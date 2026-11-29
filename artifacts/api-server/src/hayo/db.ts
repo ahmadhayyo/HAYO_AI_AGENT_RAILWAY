@@ -373,8 +373,9 @@ export async function saveBotSetting(key: string, value: unknown): Promise<void>
   }
 }
 
+let signalJournalReady = false;
 export async function ensureSignalJournalSchema(): Promise<void> {
-  if (!db) return;
+  if (!db || signalJournalReady) return;
   try {
     await db.execute(sql.raw(`
       CREATE TABLE IF NOT EXISTS "signalJournal" (
@@ -395,6 +396,14 @@ export async function ensureSignalJournalSchema(): Promise<void> {
         "createdAt" timestamp NOT NULL DEFAULT now(),
         "closedAt" timestamp
       )`));
+    // Repair: tg-box / tg-tmasr were graded with forex SL/TP rules (SL = entry),
+    // so each closed as an instant loss at the entry price. Those grades are
+    // meaningless — mark them expired so they leave the win-rate statistics.
+    // (A true binary tie also closes at the entry price; a tie is a refund.)
+    await db.execute(sql.raw(`
+      UPDATE "signalJournal" SET "status" = 'expired', "outcomeR" = NULL
+      WHERE "source" IN ('tg-box', 'tg-tmasr') AND "status" = 'loss' AND "closePrice" = "entry"`));
+    signalJournalReady = true;
     console.log("[Schema] ensureSignalJournalSchema: ok");
   } catch (e: any) {
     console.warn("[Schema] ensureSignalJournalSchema failed:", e?.message);
