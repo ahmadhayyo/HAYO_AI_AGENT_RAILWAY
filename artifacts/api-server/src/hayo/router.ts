@@ -142,6 +142,9 @@ setTimeout(async () => {
 // first per candle = pessimistic). Marks win/loss with the realized R multiple,
 // or expires signals still open after 5 days. Independent of the UI.
 const BINARY_PAYOUT = Number(process.env.HAYO_BINARY_PAYOUT ?? 0.83);
+// Every journal source graded by price at expiry (no SL/TP). tg-box and
+// tg-tmasr were missing here, so their SL = entry made every one an instant loss.
+const BINARY_JOURNAL_SOURCES = new Set(["tg-bin", "tg-wgt", "tg-trap", "tg-box", "tg-tmasr", "tg-conv-bin", "tg-conv-shadow"]);
 async function evaluateSignalJournal(): Promise<void> {
   let open: any[] = [];
   try { open = await getOpenSignals(); } catch { return; }
@@ -179,7 +182,7 @@ async function evaluateSignalJournal(): Promise<void> {
       const created = new Date(s.createdAt).getTime();
       // Binary option: graded ONLY by where price is at expiry vs. entry.
       // Win pays BINARY_PAYOUT (R = +payout), loss costs the stake (R = -1).
-      if (s.source === "tg-bin" || s.source === "tg-wgt" || s.source === "tg-trap" || s.source === "tg-conv-bin" || s.source === "tg-conv-shadow") {
+      if (BINARY_JOURNAL_SOURCES.has(s.source)) {
         const derivContract = String(s.note ?? "").match(/deriv-contract:(\d+);deriv-minutes:(\d+);deriv-purchase:(\d+);deriv-stake:([\d.]+)/);
         if (derivContract) {
           const [, contractId, durationMin, purchaseTime, stake] = derivContract;
@@ -193,7 +196,9 @@ async function evaluateSignalJournal(): Promise<void> {
         const n = Number(String(s.note ?? "").match(/binary:(\d+)/)?.[1] ?? 5);
         const tfMs = TF_MS[timeframe] ?? 6e4;
         const expiryTs = created + n * tfMs;
-        const bar = candles.find(c => c.time <= expiryTs && expiryTs < c.time + tfMs);
+        // Price AT expiry = close of the last bar that finished by then (the bar
+        // containing expiryTs closes up to one extra candle later).
+        const bar = now >= expiryTs ? candles.find(c => c.time + tfMs <= expiryTs && expiryTs < c.time + 2 * tfMs) : undefined;
         if (bar && isFinite(bar.close)) {
           const entry = Number(s.entry), up = bar.close > entry, down = bar.close < entry;
           const won = s.direction === "BUY" ? up : down;

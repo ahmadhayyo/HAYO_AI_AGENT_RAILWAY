@@ -81,6 +81,8 @@ interface AutoConfig {
   binary: boolean;            // binary-options mode: CALL/PUT + expiry, no SL/TP, no spread gate
   binaryExpiry: number;       // expiry in candles (3/5/7/10); 0 = auto (decided by the analysis)
   binaryUseWeights: boolean;   // optionally add the legacy weighting strategy to the two indicator engines
+  binaryUseTmaSr: boolean;     // Engine 1 (TMA + S/R). Off: 50.5% on 1,706 live signals regraded at expiry
+  binaryUseBox: boolean;       // breaker-box entries. Off: 39–50%; only its liquidity-trap reversal has an edge
 }
 
 const defaultAutoConfig: AutoConfig = {
@@ -94,7 +96,24 @@ const defaultAutoConfig: AutoConfig = {
   binary: false,
   binaryExpiry: 0,
   binaryUseWeights: false,
+  binaryUseTmaSr: false,
+  binaryUseBox: false,
 };
+/**
+ * Liquidity-trap session gate (UTC hours), 1m/5m only. Replay of 14 FX/metal
+ * pairs, 5m, Feb–Nov 2026: trap 58.6% (n=454) inside 03–19 UTC vs 50.9%
+ * (n=373) in 20–02 UTC (rollover + thin late-US/early-Asia liquidity). Chosen
+ * on Feb–Jul, held on Aug–Nov (56–57%). 23:00–05:59 Syria time is skipped.
+ * 15m showed no such hour effect, so it is not gated.
+ */
+const TRAP_SKIP_UTC_HOURS = new Set([20, 21, 22, 23, 0, 1, 2]);
+const TRAP_SESSION_TFS = new Set(["1m", "5m"]);
+/**
+ * Default trap expiry (candles) when the expiry setting is "auto". Same replay:
+ * 15m → 3 candles 62–65% (Feb–Jul 65%, Aug–Nov 62–65%); 5m → 1 candle 58.6%
+ * in session; longer expiries fade (15m × 5 candles: 52–54%).
+ */
+const TRAP_EXPIRY_BY_TF: Record<string, number> = { "1m": 1, "5m": 1, "15m": 3 };
 /** Binary trade still running per pair:tf (a new one opens only after it expires). */
 const binaryBusyUntil = new Map<string, number>();
 // Fusion breaker-box/trap signals are deduplicated per strategy and closed bar;
@@ -251,7 +270,9 @@ function autoMenuKeyboard(): TelegramBot.InlineKeyboardMarkup {
           { text: `${c.binaryExpiry===7?"✅ ":""}7`, callback_data: "auto:exp:7" },
           { text: `${c.binaryExpiry===10?"✅ ":""}10 شموع`, callback_data: "auto:exp:10" },
         ],
-        [{ text: "📡 محركا المؤشر: TMA/SR + الصناديق/الفخ (مستقلان)", callback_data: "auto:noop" }],
+        [{ text: "📡 المحرك الأساسي: 🪤 فخ السيولة (دائماً مفعّل)", callback_data: "auto:noop" }],
+        [{ text: `${c.binaryUseTmaSr ? "✅ TMA/SR مفعّل" : "➕ تفعيل TMA/SR (50% — غير مُوصى)"}`, callback_data: "auto:bintmasr:toggle" }],
+        [{ text: `${c.binaryUseBox ? "✅ الصناديق مفعّلة" : "➕ تفعيل الصناديق (≤50% — غير مُوصى)"}`, callback_data: "auto:binbox:toggle" }],
         [{ text: `${c.binaryUseWeights ? "✅ الأوزان مضافة" : "➕ إضافة نظام الأوزان"}`, callback_data: "auto:binweights:toggle" }],
       ] : []),
       ...(c.binary ? [] : [
@@ -1472,11 +1493,14 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             const bars = Array.isArray(fusionData.candles) ? fusionData.candles : [];
             if (!(fusionData as any).poorData && bars.length >= 150) {
               const event = lastBarBoxOrTrap(bars, { useHz: true, point: Math.pow(10, -PAIRS[pair].decimals) });
-              if (event) {
+              const sigHourUtc = new Date(Number(bars[bars.length - 1]?.time) * 1000).getUTCHours();
+              const offSession = event?.kind === "trap" && TRAP_SESSION_TFS.has(tf) && TRAP_SKIP_UTC_HOURS.has(sigHourUtc);
+              if (offSession) summary.lines.push(`🌙 ${label}: فخ السيولة خارج الجلسة (${sigHourUtc}:00 UTC) — لم تُرسل`);
+              if (event && !offSession && (event.kind === "trap" || autoConfig.binaryUseBox)) {
                 const stratKey = `${key}:fusion-${event.kind}`;
                 const candleTime = Number(bars[bars.length - 1]?.time) * 1000;
                 if (candleTime > 0 && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
-                  const expiry = autoConfig.binaryExpiry || (event.kind === "trap" ? 1 : 5);
+                  const expiry = autoConfig.binaryExpiry || (event.kind === "trap" ? TRAP_EXPIRY_BY_TF[tf] ?? 1 : 5);
                   const strategyName = event.kind === "trap" ? "فخ تجميع السيولة" : "صناديق كاسر الاتجاه";
                   const at = typeof (fusionData as any).liveAt === "number" ? (fusionData as any).liveAt : Date.now();
                   const rec: any = { dir: event.dir, entry: fusionData.price, sl: fusionData.price, tp: fusionData.price, conf: Math.round(event.boxScore), expiry };
@@ -1507,8 +1531,8 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             // Engine 1: TMA band excursion + active MTF horizontal/trend S/R.
             // It is scanned and throttled independently from the SMC engine.
             const srKeys = ["1m", "5m", "15m"] as const;
-            const srData = await Promise.all(srKeys.map(k => tf === k ? Promise.resolve(fusionData) : fetchMarket(pair, TIMEFRAMES[k])));
-            if (!(fusionData as any).poorData && srData.every(d => !(d as any).poorData)) {
+            const srData = autoConfig.binaryUseTmaSr ? await Promise.all(srKeys.map(k => tf === k ? Promise.resolve(fusionData) : fetchMarket(pair, TIMEFRAMES[k]))) : [];
+            if (autoConfig.binaryUseTmaSr && !(fusionData as any).poorData && srData.every(d => !(d as any).poorData)) {
               const asTmaBars = (d: any): TmaSrBar[] => (d.candles || []).map((c: any) => ({
                 open: c.open, high: c.high, low: c.low, close: c.close, time: Number(c.time) * 1000,
               }));
@@ -2975,6 +2999,12 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
     }
     if (data === "auto:binweights:toggle") {
       autoConfig.binaryUseWeights = !autoConfig.binaryUseWeights;
+      await sendAutoMenu(chatId, msgId);
+      return;
+    }
+    if (data === "auto:bintmasr:toggle" || data === "auto:binbox:toggle") {
+      if (data === "auto:bintmasr:toggle") autoConfig.binaryUseTmaSr = !autoConfig.binaryUseTmaSr;
+      else autoConfig.binaryUseBox = !autoConfig.binaryUseBox;
       await sendAutoMenu(chatId, msgId);
       return;
     }
