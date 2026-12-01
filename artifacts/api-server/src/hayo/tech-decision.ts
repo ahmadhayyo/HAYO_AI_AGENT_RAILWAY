@@ -87,6 +87,7 @@ export function decide(inp: {
   // A calibrated model is used only where it was validated: its own pairs, a
   // full window, complete prior-day levels.
   const eligible = !!x && inp.bars.length >= MIN_BARS && ctx?.pdh !== null;
+  const activeHere = activeCalibrations(inp.tf).filter(c => c.oos.pairs.includes(inp.pair));
   if (eligible) for (const c of activeCalibrations(inp.tf)) {
     if (!c.oos.pairs.includes(inp.pair)) continue;
     const pUp = calibratedProb(c, x!);
@@ -96,11 +97,10 @@ export function decide(inp: {
   }
   const blockers = [...inp.hardGates];
   if (calibrated.length) {
-    // One deterministic expiry everywhere: the user's fixed expiry if a model
-    // exists for it, else the model with the strongest out-of-sample evidence
-    // (a property of the model, not of this bar — no "best of N" per bar).
-    const byQuality = calibrated.slice().sort((a, b) => b.oos.lo95 - a.oos.lo95);
-    const pick = (inp.preferH !== undefined ? calibrated.find(c => c.H === inp.preferH) : undefined) ?? byQuality[0];
+    // One deterministic expiry everywhere (page, bot, auto-signals): the model
+    // with the strongest out-of-sample evidence — a property of the model, not
+    // of this bar, and not of who asks.
+    const pick = calibrated.slice().sort((a, b) => b.oos.lo95 - a.oos.lo95)[0];
     const direction = blockers.length ? "HOLD" : pick.dir;
     const value = Math.round(pick.oos.wr * 100);
     const est = Math.round(Math.max(pick.pUp, 1 - pick.pUp) * 100);   // the model's estimate for its stronger side
@@ -119,8 +119,8 @@ export function decide(inp: {
   return {
     direction, source: "agreement", value: v.agreement, H: null, breakEven: BREAK_EVEN, calibrated, families, context: ctx,
     blockers: [...blockers, ...v.blockers],
-    expiryLabel: "غير مُعايَرة — لا توجد مدة مُختبرة لهذا الفريم بعد",
-    valueLabel: `توافق الأدلة ${v.agreement}% — ليست نسبة فوز (النموذج لم يُعايَر بعد على بيانات حقيقية لهذا الفريم)`,
+    expiryLabel: activeHere.length ? "النموذج المُعايَر مُفعَّل لكن نافذة البيانات الحالية غير كافية له — قرار القواعد" : "غير مُعايَرة — لا توجد مدة مُختبرة لهذا الفريم بعد",
+    valueLabel: `توافق الأدلة ${v.agreement}% — ليست نسبة فوز (${activeHere.length ? "النموذج المُعايَر مُفعَّل لكن نافذة البيانات الحالية لا تكفيه" : "النموذج لم يُعايَر بعد على بيانات حقيقية لهذا الفريم"})`,
     summary: direction === "HOLD" ? (v.blockers[0] ?? blockers[0] ?? "لا توافق كافٍ") : `${direction === "BUY" ? "شراء" : "بيع"} — قواعد فنية غير مُعايَرة`,
   };
 }

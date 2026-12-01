@@ -1812,7 +1812,9 @@ export default function TradingAnalysis() {
                           : "🟡 انتظار"}
                       </span>
                       <span className="text-sm font-bold text-white/80 tabular-nums">
-                        {tradingData.decision?.source === "calibrated" ? `${tradingData.decision.value}%` : `توافق ${tradingData.technicalVerdict.agreement ?? tradingData.technicalVerdict.confidence}%`}
+                        {(tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "HOLD" ? ""
+                          : tradingData.decision?.source === "calibrated" ? `نجاح مُقاس ${tradingData.decision.value}%`
+                          : `توافق ${tradingData.technicalVerdict.agreement ?? tradingData.technicalVerdict.confidence}% (ليست نسبة فوز)`}
                       </span>
                     </div>
                   </div>

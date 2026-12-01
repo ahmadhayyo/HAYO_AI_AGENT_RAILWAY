@@ -4240,7 +4240,7 @@ ${scanSummary}
 
         // Fetch OHLCV + Economic News + Higher-TF in parallel
         const [tdRes, newsRes, htfRes] = await Promise.allSettled([
-          fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${input.timeframe}&outputsize=${input.timeframe === "1min" ? 900 : 450}&apikey=__API_KEY__`),
+          fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${input.timeframe}&outputsize=${input.timeframe === "1min" || input.timeframe === "5min" ? 900 : 450}&apikey=__API_KEY__`),
           fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.json",
             { signal: AbortSignal.timeout(8000) }).then(r => r.json()).catch(() => []),
           fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htfInterval}&outputsize=60&apikey=__API_KEY__`).catch(() => null),

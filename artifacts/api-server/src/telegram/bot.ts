@@ -67,7 +67,7 @@ const PAIRS: Record<string, PairInfo> = {
 interface TfConfig { interval: string; outputsize: number; label: string }
 const TIMEFRAMES: Record<string, TfConfig> = {
   "1m":  { interval: "1min",  outputsize: 900, label: "1 دقيقة"  }, // MTF TMA/SR history + liquidity-trap warm-up
-  "5m":  { interval: "5min",  outputsize: 450, label: "5 دقائق"  },
+  "5m":  { interval: "5min",  outputsize: 900, label: "5 دقائق"  }, // ≥ 2 full FX days for the calibrated evidence model
   "15m": { interval: "15min", outputsize: 450, label: "15 دقيقة" },
   "30m": { interval: "30min", outputsize: 450, label: "30 دقيقة" }, // HAYO FUSION: RSI band + warm-up
   "1h":  { interval: "1h",    outputsize: 450, label: "ساعة"     },
@@ -1692,7 +1692,9 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
                 const td: any = { ...fusionData, htfBias, binary: { expiry: autoConfig.binaryExpiry, tfMin } };
                 const rec = computeRecommendation(pair, td, [], news, { minAgreement: autoConfig.minConsensus, tf });
                 if (rec.dir === "HOLD") {
-                  summary.lines.push(`⛔ ${label}: ${rec.decision?.source === "calibrated" ? "النموذج المُعايَر" : `فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}%`} — ${rec.blockers[0] ?? rec.decision?.summary ?? "انتظار"}`);
+                  // A calibrated model saying "no entry" on an ordinary candle is not news.
+                  if (rec.decision?.source !== "calibrated" || rec.blockers.length)
+                    summary.lines.push(`⛔ ${label}: ${rec.decision?.source === "calibrated" ? "النموذج المُعايَر" : `فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}%`} — ${rec.blockers[0] ?? rec.decision?.summary ?? "انتظار"}`);
                 } else {
                   const t = rec.tech!, n = rec.expiry ?? 5, isBuy = rec.dir === "BUY", dec = rec.decision;
                   await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-tech", undefined,
@@ -1820,7 +1822,8 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           }
           // Cheap pre-check on the unified verdict before news / HTF / AI calls.
           const pre = technicalVerdict({ strategies: d.strategies, filters: d.filters, adx: (d as any).ADX ?? null, minAgreement: minConsensus });
-          if (pre.evidence.length) {
+          // …unless a calibrated model covers this pair/TF: then IT decides.
+          if (pre.evidence.length && !activeCalibrations(tf).some(c => c.oos.pairs.includes(pair))) {
             summary.lines.push(`➖ ${label}: ${pre.evidence[0]} (${pre.agreement}%)`);
             continue;
           }
@@ -2325,7 +2328,9 @@ async function runConvergenceScanInner(bot: TelegramBot, ownerChatId: number, ma
 
       await sendCompactSignal(bot, ownerChatId, {
         title: `🎯 تطابق ${tfs.map(t => t.key).join("+")}${useAI ? " + AI" : ""}`, pair, tf: lowTf.key, dir: convergenceDir,
-        entry: rec.entry, fmt: entryData.fmt, strengthPct: rec.conf, at: typeof entryData.liveAt === "number" ? entryData.liveAt : Date.now(),
+        entry: rec.entry, fmt: entryData.fmt, strengthPct: rec.conf,
+        strengthNote: rec.decision?.source === "calibrated" ? "(نجاح مُقاس للنموذج)" : aiResults.length ? "(اقتناع AI — ليست نسبة فوز)" : "(توافق الأدلة — ليست نسبة فوز)",
+        at: typeof entryData.liveAt === "number" ? entryData.liveAt : Date.now(),
         binary: { candles: rec.expiry ?? 5, tfMin },
       }, msg, chart, `📸 ${p.label} | ${topTf.key} — الشارت الحي${useAI ? " الذي قرأته نماذج AI" : ""}`);
       if (Number.isFinite(signalBarTime)) convergenceSignalBars.set(coolKey, signalBarTime);

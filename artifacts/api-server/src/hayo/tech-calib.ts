@@ -16,7 +16,9 @@ import { fetchHistory } from "./recent-backtest";
 import { evidenceSeries, htfDirSeries, fitLogit, predictLogit, type LogitModel } from "./evidence";
 import { loadBotSetting, saveBotSetting } from "./db";
 
-export const CALIB_TFS = ["1m", "5m", "15m", "30m", "1h"] as const;
+// 1m is not calibrated: its features need two full FX days (2,880 one-minute
+// bars) that the live window does not hold, so a 1m model could never be used.
+export const CALIB_TFS = ["5m", "15m", "30m", "1h"] as const;
 export type CalibTf = typeof CALIB_TFS[number];
 export const CALIB_HORIZONS = [1, 2, 3, 5] as const;
 export const BREAK_EVEN = 1 / (1 + Number(process.env.HAYO_BINARY_PAYOUT ?? 0.83));
@@ -37,10 +39,22 @@ export interface TechCalib {
   reasons: string[];                    // why it is (not) active
 }
 
-/** Wilson 95% lower bound of a proportion. */
-export function wilsonLo(win: number, n: number): number {
+/** Inverse standard normal CDF (Acklam's rational approximation, |error| < 1.2e-9). */
+function normInv(p: number): number {
+  const a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239];
+  const b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572];
+  const c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783];
+  const d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416];
+  const pl = 0.02425;
+  if (p < pl) { const q = Math.sqrt(-2 * Math.log(p)); return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
+  if (p > 1 - pl) return -normInv(1 - p);
+  const q = p - 0.5, r = q * q;
+  return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+}
+/** Wilson lower bound of a proportion at two-sided level 1−alpha (default 95%). */
+export function wilsonLo(win: number, n: number, alpha = 0.05): number {
   if (!n) return 0;
-  const z = 1.96, p = win / n;
+  const z = normInv(1 - alpha / 2), p = win / n;
   return (p + z * z / (2 * n) - z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / (1 + z * z / n);
 }
 
@@ -93,7 +107,7 @@ export async function runCalibration(opts: {
 }): Promise<TechCalib> {
   const { tf, H } = opts;
   const ms = TF_MS[tf];
-  if (!ms) throw new Error(`فريم غير مدعوم: ${tf}`);
+  if (!ms || !(CALIB_TFS as readonly string[]).includes(tf)) throw new Error(`فريم غير مدعوم للمعايرة: ${tf} (المدعوم: ${CALIB_TFS.join(" ")})`);
   const to = Math.floor((opts.now ?? Date.now()) / ms) * ms, from = to - DAYS[tf] * 86_400_000;
   const data: PairData[] = [];
   for (const [k, p] of opts.pairs.entries()) {
@@ -164,17 +178,28 @@ export async function runCalibration(opts: {
   }
   const trades = win + loss, wr = trades ? win / trades : 0, lo95 = wilsonLo(win, trades);
   const rp = randomP(moves, win);
-  // Multiple-testing correction: every re-run of the same cell is another try
-  // at a lucky result, so the random-direction p must clear 0.05 / attempts.
-  const prev = opts.save !== false ? await loadBotSetting<TechCalib>(key(tf, H)).catch(() => null) : null;
-  const attempts = (prev?.attempts ?? 0) + 1;
+  // Multiple-testing correction across ALL cells: every calibration run in the
+  // last 30 days (any TF × expiry) is another try at a lucky result, so both the
+  // random-direction p and the win-rate lower bound use alpha = 0.05 / runs.
+  // If the run log cannot be read, assume many runs (conservative).
+  let attempts = 20;
+  if (opts.save !== false) {
+    try {
+      const log = ((await loadBotSetting<number[]>("techCalibRuns")) ?? []).filter(t => Date.now() - t < CALIB_MAX_AGE_MS);
+      log.push(Date.now());
+      await saveBotSetting("techCalibRuns", log);
+      attempts = log.length;
+    } catch { /* keep the conservative default */ }
+  } else attempts = 1;
   const alpha = 0.05 / attempts;
+  const lo95c = wilsonLo(win, trades, alpha);
   const ev = wr * payout - (1 - wr);                 // expected stakes per trade at the measured win rate
   const reasons: string[] = [];
   if (trades < MIN_TRADES) reasons.push(`صفقات خارج العينة ${trades} < ${MIN_TRADES}`);
-  if (lo95 <= BREAK_EVEN) reasons.push(`الحد الأدنى للثقة ${(lo95 * 100).toFixed(1)}% ≤ التعادل ${(BREAK_EVEN * 100).toFixed(1)}%`);
+  if (lo95c <= BREAK_EVEN) reasons.push(`الحد الأدنى للثقة (بعد تصحيح ${attempts} محاولة) ${(lo95c * 100).toFixed(1)}% ≤ التعادل ${(BREAK_EVEN * 100).toFixed(1)}%`);
   if (rp >= alpha) reasons.push(`لا يختلف بما يكفي عن العشوائي (p=${rp.toFixed(3)} ≥ ${alpha.toFixed(3)} بعد تصحيح ${attempts} محاولة)`);
   if (!(brier / nb < base / nb)) reasons.push("Brier ليس أفضل من الأساس");
+  if (!(trades > 0)) reasons.push("لا صفقات");
   const calib: TechCalib = {
     tf, H, active: reasons.length === 0, thr, model, at: Date.now(), attempts,
     oos: { trades, win, loss, wr, lo95, randomP: rp, brier: brier / nb, brierBase: base / nb, from: tFrom, to: tTo, pairs: data.map(d => d.code), ev },
@@ -193,7 +218,7 @@ export function calibReport(c: TechCalib): string {
     `🎯 <b>معايرة نموذج الأدلة — ${c.tf} — مدة ${c.H} شمعة</b>`,
     `أزواج: ${c.oos.pairs.join("، ")}`,
     `خارج العينة (${d(c.oos.from)} → ${d(c.oos.to)}): ${c.oos.trades} صفقة، فوز ${(c.oos.wr * 100).toFixed(1)}% (الحد الأدنى 95%: ${(c.oos.lo95 * 100).toFixed(1)}%) | التعادل ${(BREAK_EVEN * 100).toFixed(1)}%`,
-    `مقابل اتجاه عشوائي: p=${c.oos.randomP.toFixed(3)} (المحاولة رقم ${c.attempts}) | Brier ${c.oos.brier.toFixed(4)} مقابل ${c.oos.brierBase.toFixed(4)}`,
+    `مقابل اتجاه عشوائي: p=${c.oos.randomP.toFixed(3)} (تصحيح لـ ${c.attempts} محاولة معايرة خلال 30 يوماً) | Brier ${c.oos.brier.toFixed(4)} مقابل ${c.oos.brierBase.toFixed(4)}`,
     c.oos.trades ? `القيمة المتوقعة لكل صفقة: ${c.oos.ev >= 0 ? "+" : ""}${(c.oos.ev * 100).toFixed(1)}% من المبلغ المستثمر` : `القيمة المتوقعة: — (لا صفقات)`,
     `عتبة التداول (من التدريب فقط): ${(c.thr * 100).toFixed(0)}%`,
     c.active ? `✅ <b>مُفعَّل لمدة 30 يوماً</b> — يُستخدم في القرار ويُعرض بنتيجته المقاسة. أعد المعايرة شهرياً.` : `⛔ <b>غير مُفعَّل</b>: ${c.reasons.join("؛ ")}`,
