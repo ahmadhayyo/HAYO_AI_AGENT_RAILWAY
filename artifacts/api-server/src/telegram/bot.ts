@@ -1542,6 +1542,7 @@ interface ScanSummary { checked: number; sent: number; busy?: boolean; lines: st
 type ScanPhase = "all" | "pre" | "post";
 let lastFusionReportCheck = 0;
 const scanRunning: Record<ScanPhase, boolean> = { all: false, pre: false, post: false };
+const autoScanErrLoggedAt = new Map<string, number>();
 
 async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTimeLocal: Map<string, number>, manual = false, phase: ScanPhase = "all"): Promise<ScanSummary> {
   const summary: ScanSummary = { checked: 0, sent: 0, lines: [] };
@@ -1813,7 +1814,12 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           }, msg, chart, `📸 ${PAIRS[pair].label} | ${tf} — الشارت الحي${useAI ? " الذي قرأته نماذج AI" : ""}`);
         } catch (err: any) {
           summary.lines.push(`⚠️ ${label}: خطأ في البيانات`);
-          console.error(`[AutoScan] ${key} error:`, err.message);
+          // The dot scan runs every few seconds: log a failing pair/TF once a minute.
+          const logKey = `${key}:${err.message}`;
+          if (Date.now() - (autoScanErrLoggedAt.get(logKey) ?? 0) > 60_000) {
+            autoScanErrLoggedAt.set(logKey, Date.now());
+            console.error(`[AutoScan] ${key} error:`, err.message);
+          }
         }
       }
     };
