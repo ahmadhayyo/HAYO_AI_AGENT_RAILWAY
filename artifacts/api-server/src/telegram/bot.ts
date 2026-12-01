@@ -18,6 +18,9 @@ import { technicalVerdict, aiDecisionGates, DEFAULT_MIN_AGREEMENT, type TechVerd
 import { lastBarFusionSignal, FUSION_HTF, fusionWarmup, normalizeFusion, DEFAULT_FUSION, FUSION_LIMITS, type FusionBar, type FusionSettings } from "../hayo/hayo-fusion";
 import { decideSignal, trapAgreement, TRAP_POLICY, WEIGHTS_MIN_GRADE, minGradeFor, setFastGradeOverride, type MinGrade } from "../hayo/signal-policy";
 import { runRecentBacktest, winRate, netStakes, margin95, type BacktestResult } from "../hayo/recent-backtest";
+import { runTechBacktest, techBacktestReport, TECH_DEFAULT_DAYS } from "../hayo/tech-backtest";
+import { decide, type TechDecision } from "../hayo/tech-decision";
+import { refreshCalibrations, runCalibration, calibReport, storedCalibration, activeCalibrations, CALIB_TFS, CALIB_HORIZONS } from "../hayo/tech-calib";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
 import { loadBotSetting, saveBotSetting } from "../hayo/db";
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "../hayo/meta-model";
@@ -25,7 +28,7 @@ import { freshExtremeNoLine, trendMisaligned, type TrendGateMode } from "../hayo
 import { executeDerivSignal, getDerivSettings, updateDerivSettings, setDerivToken, derivAccount, setDerivNotifier } from "../hayo/deriv-bridge";
 import {
   calcRSI, calcMACD, calcBB, calcATR, calcStochastic, calcWilliamsR,
-  calcPivotPoints, calcADX, calcStrategies, calcFilters, spreadCostPct, TYPICAL_SPREAD, toUtcMs,
+  calcPivotPoints, calcADX, calcStrategies, calcFilters, spreadCostPct, TYPICAL_SPREAD, toUtcMs, analyzeWindow,
   type StrategySignal, type FilterResult,
 } from "../hayo/market-analysis";
 
@@ -64,7 +67,7 @@ const PAIRS: Record<string, PairInfo> = {
 interface TfConfig { interval: string; outputsize: number; label: string }
 const TIMEFRAMES: Record<string, TfConfig> = {
   "1m":  { interval: "1min",  outputsize: 900, label: "1 دقيقة"  }, // MTF TMA/SR history + liquidity-trap warm-up
-  "5m":  { interval: "5min",  outputsize: 450, label: "5 دقائق"  },
+  "5m":  { interval: "5min",  outputsize: 900, label: "5 دقائق"  }, // ≥ 2 full FX days for the calibrated evidence model
   "15m": { interval: "15min", outputsize: 450, label: "15 دقيقة" },
   "30m": { interval: "30min", outputsize: 450, label: "30 دقيقة" }, // HAYO FUSION: RSI band + warm-up
   "1h":  { interval: "1h",    outputsize: 450, label: "ساعة"     },
@@ -508,7 +511,11 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
   const closedValues = dropFormingCandle(json.values, tfCfg.interval);
   const quality = assessData(p.tdSymbol, closedValues, tfCfg.interval);
   const flatShare = quality.flatShare;
-  const rawCandles = [...closedValues].reverse();
+  const allCandles = [...closedValues].reverse();
+  // 5m fetches 900 bars only so the calibrated evidence model sees two full FX
+  // days; every rule-based engine keeps its 450-bar window (S/R levels, touch
+  // counts and the replay /backtest_tech depend on the window length).
+  const rawCandles = tfCfg.interval === "5min" ? allCandles.slice(-450) : allCandles;
   if (rawCandles.length < 20) throw new Error("بيانات غير كافية من مزود البيانات");
 
   const closes = rawCandles.map((c: any) => parseFloat(c.close));
@@ -521,20 +528,13 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
   const dec    = p.decimals;
   const fmt    = (n: number) => n.toFixed(dec);
 
-  const RSI    = calcRSI(closes);
-  const SMA20  = smaN(closes, 20);
-  const SMA50  = smaN(closes, 50);
-  const SMA200 = closes.length >= 200 ? smaN(closes, 200) : null;
-  const MACD   = calcMACD(closes);
-  const BB     = calcBB(closes);
-  const ATR    = calcATR(highs, lows, closes);
-  // Extra indicators for the full 15-strategy set (same as the web engine).
-  const STOCH  = calcStochastic(closes, highs, lows);
-  const WILLR  = calcWilliamsR(closes, highs, lows);
-  const PIVOTS = calcPivotPoints(highs, lows, closes, rawCandles.map((c: any) => c.datetime));
-  const ADX    = calcADX(highs, lows, closes);
-  const strategies = calcStrategies(closes, highs, lows, SMA20, SMA50, SMA200, RSI, MACD, BB, ATR, STOCH, WILLR, ADX, PIVOTS, opens, volumes);
-  const filters    = calcFilters(price, SMA20, SMA50, SMA200, RSI, ATR, closes, { highs, lows, market24x7: pair === "BTCUSD" || pair === "ETHUSD" });
+  // One shared computation (hayo/market-analysis analyzeWindow) — the replay
+  // backtest (/backtest_tech) runs the very same code on historical windows.
+  const W = analyzeWindow(
+    rawCandles.map((c: any, i: number) => ({ open: opens[i], high: highs[i], low: lows[i], close: closes[i], volume: volumes[i], time: c.datetime })),
+    { market24x7: pair === "BTCUSD" || pair === "ETHUSD" },
+  );
+  const { RSI, SMA20, SMA50, SMA200, MACD, BB, ATR, STOCH, WILLR, PIVOTS, ADX, strategies, filters } = W;
 
   const marketResult = {
     price, fmt, RSI, SMA20, SMA50, SMA200, MACD, BB, ATR,
@@ -551,6 +551,11 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
     candles: rawCandles.map((c: any, i: number) => ({
       time: Math.floor(toUtcMs(String(c.datetime)) / 1000),
       open: opens[i], high: highs[i], low: lows[i], close: closes[i], volume: volumes[i],
+    })),
+    // The full fetched window — for the evidence model (decide()) only.
+    candlesLong: allCandles.map((c: any) => ({
+      time: Math.floor(toUtcMs(String(c.datetime)) / 1000),
+      open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close),
     })),
   };
 
@@ -990,6 +995,7 @@ function expectedSpread(pair: string, at = Date.now()): number | null {
 }
 
 interface Recommendation {
+  decision?: TechDecision;              // the platform's final technical decision (calibrated or agreement)
   dir: "BUY" | "SELL" | "HOLD";
   conf: number;
   entry: number; sl: number; tp: number; rr: number;
@@ -1010,7 +1016,7 @@ export function computeRecommendation(
   d: Awaited<ReturnType<typeof fetchMarket>>,
   aiResults: any[],
   news: NewsEvent[] = [],
-  opts: { minAgreement?: number } = {},
+  opts: { minAgreement?: number; tf?: string } = {},
 ): Recommendation {
   // ONE technical decision for the bot and the web page (hayo/tech-verdict.ts):
   // regime-weighted strategy families, filters as real gates, trend + HTF.
@@ -1024,6 +1030,30 @@ export function computeRecommendation(
   };
   const tech = technicalVerdict(vin);
   const ai = aiConsensus(aiResults);
+  // The platform's final technical decision (same function as the web page):
+  // a calibrated evidence model when one is active for this timeframe.
+  let decision: TechDecision | undefined;
+  try {
+    const cs: any[] = Array.isArray((d as any).candlesLong) ? (d as any).candlesLong : Array.isArray((d as any).candles) ? (d as any).candles : [];
+    if (cs.length > 80) {
+      const gaps = cs.slice(-20).map((c: any, i: number, a: any[]) => (i ? (c.time - a[i - 1].time) * 1000 : Infinity)).filter(isFinite).sort((a: number, b: number) => a - b);
+      const barMs = gaps[Math.floor(gaps.length / 2)] || 60_000;
+      const tfOf: Record<number, string> = { 60_000: "1m", 300_000: "5m", 900_000: "15m", 1_800_000: "30m", 3_600_000: "1h", 14_400_000: "4h", 86_400_000: "1d" };
+      const tfMsOf: Record<string, number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
+      const hard: string[] = [];
+      if (vin.poorData) hard.push(`بيانات السوق غير صالحة (${vin.poorData})`);
+      if (vin.newsDanger) hard.push(`خبر عالي التأثير: ${vin.newsDanger}`);
+      const vol = (d.filters as any[]).find(f => f.id === "volatility_filter");
+      if (vol && !vol.passed) hard.push("تقلب مفرط");
+      const tfKnown = opts.tf && tfMsOf[opts.tf] ? opts.tf : tfOf[barMs] ?? "";
+      decision = decide({
+        pair, tf: tfKnown, barMs: tfMsOf[tfKnown] ?? barMs, htfDir: vin.htfDir ?? 0, verdict: tech, hardGates: hard, decimals: PAIRS[pair]?.decimals,
+        bars: cs.map((c: any) => ({ t: c.time * 1000, open: c.open, high: c.high, low: c.low, close: c.close })),
+        preferH: ((d as any).binary?.expiry as number | undefined) || undefined,
+      });
+    }
+  } catch (e: any) { console.warn("[decide] bot:", e?.message); }
+  const calibrated = decision?.source === "calibrated";
 
   let dir: "BUY" | "SELL" | "HOLD";
   let conf: number;
@@ -1035,20 +1065,27 @@ export function computeRecommendation(
     // the technical evidence, and inside the same factual gates.
     dir = ai.label === "SPLIT" ? "HOLD" : ai.label;
     conf = ai.avgConf;
+    if (calibrated) {
+      // Calibrated model decides; the AI may only confirm it or veto it.
+      if (decision!.direction === "HOLD") dir = "HOLD";
+      else if (dir !== decision!.direction) { reasons.push(`نماذج AI لم تؤكد قرار النموذج المُعايَر (${decision!.direction === "BUY" ? "شراء" : "بيع"}) — رفض`); dir = "HOLD"; }
+      conf = decision!.value;
+    }
     reasons.push(`أصوات AI: ${ai.buys} شراء · ${ai.sells} بيع · ${ai.holds} انتظار من ${ai.answered}`);
     reasons.push(ai.label === "SPLIT"
       ? "تعادل في الأصوات — لا توافق كافٍ"
       : `القرار الأكثر توافقاً: ${ai.label === "BUY" ? "شراء" : ai.label === "SELL" ? "بيع" : "انتظار"} (${ai.votes}/${ai.answered})`);
-    if (dir !== "HOLD") blockers.push(...aiDecisionGates(tech, dir, vin));
+    if (calibrated) blockers.push(...decision!.blockers);   // hard gates only; the model already decided
+    else if (dir !== "HOLD") blockers.push(...aiDecisionGates(tech, dir, vin));
     // Quorum: "the answer most models agree on" needs at least 2 models answering.
     if (ai.answered < MIN_AI_ANSWERS) {
       blockers.push(`استجاب ${ai.answered} من ${aiResults.length} نماذج AI فقط — القرار التوافقي يحتاج ${MIN_AI_ANSWERS} نماذج على الأقل (تحقق من مفاتيح/رصيد النماذج)`);
     }
   } else {
-    // Technical only: the verdict itself (agreement ≥ threshold, ≥ 4 strategies, all gates).
-    dir = tech.direction;
-    conf = tech.agreement;
-    blockers.push(...tech.blockers);
+    // Technical only: the calibrated decision when active, else the verdict
+    // itself (agreement ≥ threshold, ≥ 4 strategies, all gates).
+    if (calibrated) { dir = decision!.direction; conf = decision!.value; blockers.push(...decision!.blockers); }
+    else { dir = tech.direction; conf = tech.agreement; blockers.push(...tech.blockers); }
     if (aiResults.length > 0) blockers.push(`لم يستجب أي نموذج AI من ${aiResults.length} (تحقق من مفاتيح/رصيد النماذج)`);
   }
 
@@ -1106,7 +1143,11 @@ export function computeRecommendation(
     else if (votes.length) { expiry = votes[Math.floor((votes.length - 1) / 2)]; expiryFrom = "AI"; }
     else { const adx = d.ADX?.adx ?? 20; expiry = adx >= 30 ? 10 : adx >= 25 ? 7 : adx >= 20 ? 5 : 3; expiryFrom = "ADX"; }
   }
-  return { dir, conf, entry, sl, tp, rr, levelsFrom, reasons, blockers, costPct, expiry, expiryFrom, tech };
+  if (calibrated && binary && dir !== "HOLD" && decision!.H) {
+    if (binary.expiry > 0 && binary.expiry !== decision!.H) reasons.push(`المدة ${decision!.H} شمعة من النموذج المُعايَر (مدتك المضبوطة ${binary.expiry} غير مُعايَرة)`);
+    expiry = decision!.H; expiryFrom = "fixed";
+  }
+  return { decision, dir, conf, entry, sl, tp, rr, levelsFrom, reasons, blockers, costPct, expiry, expiryFrom, tech };
 }
 
 function buildRecommendation(
@@ -1122,9 +1163,17 @@ function buildRecommendation(
     aiResults.some((r: any) => ["BUY", "SELL", "HOLD"].includes(r.signal))
       ? `<b>━━ ✅ القرار النهائي — الأكثر توافقاً بين نماذج AI ━━</b>`
       : `<b>━━ ✅ القرار النهائي — تحليل فني (بدون AI) ━━</b>`,
-    rec.dir === "HOLD" ? dirLabel : `${dirLabel} | ثقة <code>${rec.conf}%</code>`,
+    // Technical path: rec.conf is the weighted evidence agreement, not a win rate;
+    // AI path: the models' self-reported confidence. Name each for what it is.
+    rec.decision?.source === "calibrated"
+      ? `${dirLabel} | 🎯 ${rec.decision.valueLabel}`
+      : rec.dir === "HOLD" ? dirLabel : `${dirLabel} | ${aiResults.some((r: any) => ["BUY", "SELL", "HOLD"].includes(r.signal)) ? "ثقة AI المعلنة" : "توافق الأدلة"} <code>${rec.conf}%</code> <i>(ليست نسبة فوز — لم يُعايَر بعد)</i>`,
     `📝 <i>${rec.reasons.join("، ")}.</i>`,
   ];
+  if (rec.decision?.families.length) {
+    out.push(`<b>🧪 الأدلة الخمس:</b>`);
+    for (const f of rec.decision.families) out.push(`${f.lean > 0 ? "🟢" : f.lean < 0 ? "🔴" : "⚪"} <b>${f.name}:</b> ${f.text}`);
+  }
   for (const b of rec.blockers) out.push(`⛔ ${b}`);
   const binary = (d as any).binary as { expiry: number; tfMin: number } | undefined;
   if (binary) {
@@ -1446,6 +1495,7 @@ function buildAIMsg(
 // Each sent signal starts a 4h cooldown for that pair/TF (only when SENT).
 // ─── /backtest: replay the live binary signals on recent Dukascopy data ──
 let backtestRunning = false;
+let techBacktestStop = false;
 function backtestReport(results: BacktestResult[]): string {
   const r0 = results[0];
   const m = WEIGHT_MODELS[r0.modelId];
@@ -1548,6 +1598,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
   const summary: ScanSummary = { checked: 0, sent: 0, lines: [] };
   if (!autoConfig.enabled && !manual) return summary;
   if (manual ? autoManualRunning : scanRunning[phase]) { summary.busy = true; return summary; }
+  void refreshCalibrations();                        // calibrated models (cached, re-read every 10 min)
   if (manual) autoManualRunning = true; else scanRunning[phase] = true;
   try {
     const { pairs, timeframes, minConsensus, minAIConfidence, useAI } = autoConfig;
@@ -1641,24 +1692,31 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
               const pre = technicalVerdict({ strategies: (fusionData as any).strategies, filters: (fusionData as any).filters, adx: (fusionData as any).ADX ?? null, minAgreement: autoConfig.minConsensus });
               const stratKey = `${key}:tech`;
               const candleTime = Number(bars[bars.length - 1]?.time) * 1000;
-              if (!pre.evidence.length && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
+              // With a calibrated model active for this TF and pair, IT decides — the
+              // rule-based pre-check must not hide its signals.
+              const calibratedHere = activeCalibrations(tf).some(c => c.oos.pairs.includes(pair));
+              if ((calibratedHere || !pre.evidence.length) && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
                 fusionSignalSeenAt.set(stratKey, candleTime);
                 const [news, htfBias] = await Promise.all([fetchEconomicNews(pair), computeHtfBias(pair, tf)]);
                 const td: any = { ...fusionData, htfBias, binary: { expiry: autoConfig.binaryExpiry, tfMin } };
-                const rec = computeRecommendation(pair, td, [], news, { minAgreement: autoConfig.minConsensus });
+                const rec = computeRecommendation(pair, td, [], news, { minAgreement: autoConfig.minConsensus, tf });
                 if (rec.dir === "HOLD") {
-                  summary.lines.push(`⛔ ${label}: فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}% — ${rec.blockers[0] ?? "انتظار"}`);
+                  // A calibrated model saying "no entry" on an ordinary candle is not news.
+                  if (rec.decision?.source !== "calibrated" || rec.blockers.length)
+                    summary.lines.push(`⛔ ${label}: ${rec.decision?.source === "calibrated" ? "النموذج المُعايَر" : `فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}%`} — ${rec.blockers[0] ?? rec.decision?.summary ?? "انتظار"}`);
                 } else {
-                  const t = rec.tech!, n = rec.expiry ?? 5, isBuy = rec.dir === "BUY";
+                  const t = rec.tech!, n = rec.expiry ?? 5, isBuy = rec.dir === "BUY", dec = rec.decision;
                   await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-tech", undefined,
-                    `TECH;agree:${t.agreement};n:${t.agreeing}/${t.agreeing + t.opposing};regime:${t.regime}`);
+                    `TECH;src:${dec?.source ?? "agreement"};agree:${t.agreement};n:${t.agreeing}/${t.agreeing + t.opposing};regime:${t.regime}${dec?.source === "calibrated" ? `;H:${dec.H}` : ""}`);
                   await sendHtmlSafe(bot, ownerChatId, [
                     `📊 <b>التحليل الفني — إشارة تلقائية</b>`,
                     `💱 ${PAIRS[pair].label} | ⏱ ${TIMEFRAMES[tf].label}`,
                     isBuy ? `🟢 <b>شراء (CALL)</b>` : `🔴 <b>بيع (PUT)</b>`,
-                    `🎯 تطابق <b>${t.agreement}%</b> — ${t.agreeing} استراتيجية مع، ${t.opposing} ضد`,
-                    ...t.reasons.filter(r => !r.startsWith("الاستراتيجيات")).map(r => `• ${r}`),
-                    `✅ الفلاتر: التقلب، الجلسة، RSI، الاتجاه — اجتازت`,
+                    dec?.source === "calibrated"
+                      ? `🎯 ${dec.valueLabel}`
+                      : `🎯 توافق الأدلة <b>${t.agreement}%</b> (ليست نسبة فوز — غير مُعايَر) — ${t.agreeing} استراتيجية مع، ${t.opposing} ضد`,
+                    ...(dec?.families ?? []).slice(0, 4).map(f => `${f.lean > 0 ? "🟢" : f.lean < 0 ? "🔴" : "⚪"} ${f.name}: ${f.text}`),
+                    dec?.source === "calibrated" ? `✅ لا موانع قاطعة (بيانات، أخبار، تقلب مفرط)` : `✅ الفلاتر: التقلب، الجلسة، RSI، الاتجاه — اجتازت`,
                     `▶️ ادخل الآن — المدة: <b>${n} ${n === 1 ? "شمعة" : "شموع"}</b> (${n * tfMin} د)`,
                   ].join("\n"));
                   binaryBusyUntil.set(stratKey, Date.now() + n * tfMin * 60_000);
@@ -1773,7 +1831,8 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           }
           // Cheap pre-check on the unified verdict before news / HTF / AI calls.
           const pre = technicalVerdict({ strategies: d.strategies, filters: d.filters, adx: (d as any).ADX ?? null, minAgreement: minConsensus });
-          if (pre.evidence.length) {
+          // …unless a calibrated model covers this pair/TF: then IT decides.
+          if (pre.evidence.length && !activeCalibrations(tf).some(c => c.oos.pairs.includes(pair))) {
             summary.lines.push(`➖ ${label}: ${pre.evidence[0]} (${pre.agreement}%)`);
             continue;
           }
@@ -1784,7 +1843,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           let msg: string;
           if (useAI) {
             const aiResults = await runAI(pair, tf, d, news, chart, htfBias);
-            rec = computeRecommendation(pair, d, aiResults, news, { minAgreement: minConsensus });
+            rec = computeRecommendation(pair, d, aiResults, news, { minAgreement: minConsensus, tf });
             const ai = aiConsensus(aiResults);
             if (rec.dir === "HOLD" || ai.avgConf < minAIConfidence) {
               summary.lines.push(`🤖 ${label}: فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}% لكن قرار AI ${rec.dir === "BUY" ? "شراء" : rec.dir === "SELL" ? "بيع" : "انتظار"} (ثقة ${ai.avgConf}%)${rec.blockers.length ? " — " + rec.blockers[0] : ""}`);
@@ -1793,7 +1852,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, autoConfig.binary ? "tg-bin" : "tg-auto");
             msg = buildAIMsg(pair, tf, d, aiResults, true, news, htfBias, await journalStatsLine(autoConfig.binary));
           } else {
-            rec = computeRecommendation(pair, d, [], news, { minAgreement: minConsensus });
+            rec = computeRecommendation(pair, d, [], news, { minAgreement: minConsensus, tf });
             if (rec.dir === "HOLD") {
               summary.lines.push(`⛔ ${label}: ${rec.blockers[0] || "القرار الفني النهائي انتظار"}`);
               continue;
@@ -1809,7 +1868,9 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           console.log(`[AutoScan] 🚨 Signal: ${key} ${rec.dir} (tech ${rec.tech?.agreement ?? 0}%)`);
           await sendCompactSignal(bot, ownerChatId, {
             title: `📈 إشارة تلقائية${useAI ? " — AI" : " — فني"}`, pair, tf, dir: rec.dir as "BUY" | "SELL",
-            entry: rec.entry, fmt: d.fmt, strengthPct: rec.conf, at: typeof (d as any).liveAt === "number" ? (d as any).liveAt : Date.now(),
+            entry: rec.entry, fmt: d.fmt, strengthPct: rec.conf,
+            strengthNote: rec.decision?.source === "calibrated" ? "(نجاح مُقاس للنموذج)" : useAI ? "(اقتناع AI — ليست نسبة فوز)" : "(توافق الأدلة — ليست نسبة فوز)",
+            at: typeof (d as any).liveAt === "number" ? (d as any).liveAt : Date.now(),
             forex: { sl: rec.sl },
           }, msg, chart, `📸 ${PAIRS[pair].label} | ${tf} — الشارت الحي${useAI ? " الذي قرأته نماذج AI" : ""}`);
         } catch (err: any) {
@@ -2276,7 +2337,9 @@ async function runConvergenceScanInner(bot: TelegramBot, ownerChatId: number, ma
 
       await sendCompactSignal(bot, ownerChatId, {
         title: `🎯 تطابق ${tfs.map(t => t.key).join("+")}${useAI ? " + AI" : ""}`, pair, tf: lowTf.key, dir: convergenceDir,
-        entry: rec.entry, fmt: entryData.fmt, strengthPct: rec.conf, at: typeof entryData.liveAt === "number" ? entryData.liveAt : Date.now(),
+        entry: rec.entry, fmt: entryData.fmt, strengthPct: rec.conf,
+        strengthNote: rec.decision?.source === "calibrated" ? "(نجاح مُقاس للنموذج)" : aiResults.length ? "(اقتناع AI — ليست نسبة فوز)" : "(توافق الأدلة — ليست نسبة فوز)",
+        at: typeof entryData.liveAt === "number" ? entryData.liveAt : Date.now(),
         binary: { candles: rec.expiry ?? 5, tfMin },
       }, msg, chart, `📸 ${p.label} | ${topTf.key} — الشارت الحي${useAI ? " الذي قرأته نماذج AI" : ""}`);
       if (Number.isFinite(signalBarTime)) convergenceSignalBars.set(coolKey, signalBarTime);
@@ -2538,6 +2601,7 @@ function liveFeedLine(): string {
 
 export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, botRole: "trading" | "bridge" = "bridge"): TelegramBot | undefined {
   startLiveFeed();
+  void refreshCalibrations(true);
   const token = tokenOverride || BOT_TOKEN;
   if (!token)    { console.log("[TelegramBot] Bot token not set — disabled"); return; }
   if (!OWNER_ID) { console.log("[TelegramBot] TELEGRAM_OWNER_CHAT_ID not set — disabled"); return; }
@@ -2959,6 +3023,109 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       console.warn("[Backtest] error:", e?.message);
       try { await bot.sendMessage(chatId, `❌ فشل الاختبار: ${e?.message ?? e}`); } catch {}
     } finally { backtestRunning = false; }
+  });
+
+  // /calibrate_tech TF hN — fit the pooled evidence model on all FX/metal pairs and
+  // activate it ONLY if it passes the out-of-sample gate (tech-calib.ts).
+  bot.onText(/^\/calibrate_tech\b(.*)$/, async (msg, match) => {
+    const chatId = msg.chat.id;
+    if (!isOwner(chatId)) return;
+    const args = (match?.[1] ?? "").trim().split(/\s+/).filter(Boolean);
+    const tf = args.find(a => (CALIB_TFS as readonly string[]).includes(a.toLowerCase()))?.toLowerCase();
+    const hArg = args.find(a => /^h\d+$/i.test(a));
+    const H = hArg ? Number(hArg.slice(1)) : NaN;
+    if (!tf || !(CALIB_HORIZONS as readonly number[]).includes(H)) {
+      try { await bot.sendMessage(chatId, `🎯 <b>معايرة نموذج الأدلة</b>\n<code>/calibrate_tech 5m h1</code>\nالفريم: ${CALIB_TFS.join(" ")} — المدة: ${CALIB_HORIZONS.map(h => "h" + h).join(" ")}\nيُدرَّب على كل أزواج العملات والمعادن معاً، ويُفعَّل فقط إذا نجح خارج العينة. يستغرق 2–6 دقائق.`, { parse_mode: "HTML" }); } catch {}
+      return;
+    }
+    if (backtestRunning) { try { await bot.sendMessage(chatId, "⏳ اختبار آخر قيد التشغيل — انتظر انتهاءه أو /backtest_stop."); } catch {} return; }
+    backtestRunning = true; techBacktestStop = false;
+    const started = Date.now();
+    try {
+      const head = `🎯 معايرة ${tf} — مدة ${H} شمعة`;
+      const status = await bot.sendMessage(chatId, `${head}\n⏳ بدء…`);
+      const pairs = [...WEIGHTED_ASSETS].map(code => ({ code, symbol: PAIRS[code].tdSymbol }));
+      const c = await runCalibration({
+        tf, H, pairs,
+        shouldStop: () => techBacktestStop || Date.now() - started > 10 * 60_000,
+        onProgress: async (m) => { try { await bot.editMessageText(`${head}\n${m}`, { chat_id: chatId, message_id: status.message_id }); } catch {} },
+      });
+      console.log(`[Calib] ${tf} h${H}: active=${c.active} n=${c.oos.trades} wr=${(c.oos.wr * 100).toFixed(1)} lo=${(c.oos.lo95 * 100).toFixed(1)} p=${c.oos.randomP}`);
+      await deliverLong(bot, chatId, calibReport(c), { editMessageId: status.message_id });
+    } catch (e: any) {
+      console.warn("[Calib] error:", e?.message);
+      try { await bot.sendMessage(chatId, `❌ فشلت المعايرة: ${e?.message ?? e}`); } catch {}
+    } finally { backtestRunning = false; techBacktestStop = false; }
+  });
+  bot.onText(/^\/calib_status\b/, async (msg) => {
+    if (!isOwner(msg.chat.id)) return;
+    await refreshCalibrations(true);
+    const lines = ["🎯 <b>حالة المعايرة</b>"];
+    for (const tf of CALIB_TFS) for (const H of CALIB_HORIZONS) {
+      const c = storedCalibration(tf, H);
+      if (c) lines.push(`${c.active ? "✅" : "⛔"} ${tf} h${H}: ${c.oos.trades} صفقة، ${(c.oos.wr * 100).toFixed(1)}% (أدنى ${(c.oos.lo95 * 100).toFixed(1)}%)${c.active ? "" : ` — ${c.reasons[0] ?? ""}`}`);
+    }
+    if (lines.length === 1) lines.push("لا معايرة بعد — شغّل <code>/calibrate_tech 5m h1</code>");
+    try { await bot.sendMessage(msg.chat.id, lines.join("\n"), { parse_mode: "HTML" }); } catch {}
+  });
+
+  // /backtest_tech PAIR TF [Hn] [days] [aNN] — replay the technical verdict and the
+  // evidence model on history (owner only, one run at a time, /backtest_stop).
+  bot.onText(/^\/backtest_stop\b/, async (msg) => {
+    if (!isOwner(msg.chat.id)) return;
+    techBacktestStop = true;
+    try { await bot.sendMessage(msg.chat.id, backtestRunning ? "⏹ سيتوقف الاختبار ويرسل ما حسبه حتى الآن." : "لا يوجد اختبار قيد التشغيل."); } catch {}
+  });
+  bot.onText(/^\/backtest_tech\b(.*)$/, async (msg, match) => {
+    const chatId = msg.chat.id;
+    if (!isOwner(chatId)) return;
+    const args = (match?.[1] ?? "").trim().split(/\s+/).filter(Boolean);
+    let pair = "EURUSD", tf = "5m", H = 1, days: number | undefined, minAgreement = autoConfig.minConsensus || 70;
+    for (const a of args) {
+      const c = a.toUpperCase().replace("/", "");
+      if (PAIRS[c]) pair = c;
+      else if (/^(1m|5m|15m|30m|1h)$/i.test(a)) tf = a.toLowerCase();
+      else if (/^h\d+$/i.test(a)) H = Math.max(1, Math.min(20, Number(a.slice(1))));
+      else if (/^a\d+$/i.test(a)) minAgreement = Math.max(50, Math.min(95, Number(a.slice(1))));
+      else if (/^\d+$/.test(a)) days = Math.max(1, Math.min(400, Number(a)));
+    }
+    if (!args.length) {
+      try {
+        await bot.sendMessage(chatId, [
+          "🧪 <b>اختبار التحليل الفني على التاريخ</b>",
+          "<code>/backtest_tech EURUSD 5m h1 30</code>",
+          "الزوج، الفريم (1m 5m 15m 30m 1h)، المدة hN بالشموع، عدد الأيام (اختياري)، aNN حد التطابق.",
+          `الأيام الافتراضية: ${Object.entries(TECH_DEFAULT_DAYS).map(([k, v]) => `${k}=${v}`).join("، ")}. يستغرق 1–5 دقائق.`,
+        ].join("\n"), { parse_mode: "HTML" });
+      } catch {}
+      return;
+    }
+    if (backtestRunning) { try { await bot.sendMessage(chatId, "⏳ اختبار آخر قيد التشغيل — انتظر انتهاءه أو /backtest_stop."); } catch {} return; }
+    backtestRunning = true; techBacktestStop = false;
+    const started = Date.now();
+    try {
+      const head = `🧪 ${PAIRS[pair].label} ${tf} — مدة ${H} شمعة`;
+      const status = await bot.sendMessage(chatId, `${head}\n⏳ بدء الاختبار…`);
+      const res = await runTechBacktest({
+        pair, symbol: PAIRS[pair].tdSymbol, tf, H, days, minAgreement, market24x7: pair === "BTCUSD" || pair === "ETHUSD",
+        window: TIMEFRAMES[tf]?.outputsize,
+        shouldStop: () => techBacktestStop || Date.now() - started > 8 * 60_000,
+        onProgress: async (m) => { try { await bot.editMessageText(`${head}\n${m}`, { chat_id: chatId, message_id: status.message_id }); } catch {} },
+      });
+      if (res.evidence) {
+        // Candidate only — activating it in live signals is a separate, explicit step.
+        await saveBotSetting(`techModel:${pair}:${tf}:h${H}`, {
+          at: Date.now(), from: res.from, to: res.to, model: res.evidence.model,
+          oos: { brier: res.evidence.brier, brierBase: res.evidence.brierBase, testN: res.evidence.testN,
+            byThreshold: res.evidence.byThreshold.map(b => ({ thr: b.thr, win: b.t.win, loss: b.t.loss, p: b.randomP })) },
+        });
+      }
+      console.log(`[BacktestTech] ${pair} ${tf} h${H}: verdict n=${res.verdict.total.win + res.verdict.total.loss} win=${winRate(res.verdict.total)?.toFixed(1)}% p=${res.verdict.randomP}`);
+      await deliverLong(bot, chatId, techBacktestReport(res), { editMessageId: status.message_id });
+    } catch (e: any) {
+      console.warn("[BacktestTech] error:", e?.message);
+      try { await bot.sendMessage(chatId, `❌ فشل الاختبار: ${e?.message ?? e}`); } catch {}
+    } finally { backtestRunning = false; techBacktestStop = false; }
   });
 
   // ── Callback Query ─────────────────────────────────────────────

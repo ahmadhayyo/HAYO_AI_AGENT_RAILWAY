@@ -300,6 +300,15 @@ export async function fetchDerivCandles(symbol: string, interval: string, output
     .filter((c: any) => [c.open, c.high, c.low, c.close, c.epoch].every((x: any) => isFinite(Number(x))))
     .map((c: any) => ({ datetime: new Date(Number(c.epoch) * 1000).toISOString(), open: String(c.open), high: String(c.high), low: String(c.low), close: String(c.close), volume: "0" }))
     .reverse();
+  // Deriv sometimes returns far less history than asked (e.g. 209 of 450 15-minute
+  // gold candles) — too short for SMA200 / the indicator's 210-bar warm-up. Then
+  // the next provider is used for this request.
+  const needed = Math.floor(Math.min(outputsize, 250) * 0.95);
+  if (values.length < needed) {
+    const key = `short:${d}:${g}`;
+    if (!derivErrLogged.has(key)) { derivErrLogged.add(key); console.warn(`[LiveFeed] Deriv ${d} ${interval}: only ${values.length}/${outputsize} candles — using the next provider`); }
+    return null;
+  }
   return values.length ? { status: "ok", values, meta: { source: "deriv" } } : null;
 }
 

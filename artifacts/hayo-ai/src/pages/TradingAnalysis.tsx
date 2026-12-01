@@ -110,6 +110,20 @@ interface TradingData {
     bias: "BUY" | "SELL" | "NEUTRAL";
     note: string;
   };
+  /** The platform's final technical decision (server tech-decision.ts — same as the bot). */
+  decision?: {
+    direction: "BUY" | "SELL" | "HOLD";
+    source: "calibrated" | "agreement";
+    value: number;
+    valueLabel: string;
+    H: number | null;
+    expiryLabel?: string;
+    breakEven: number;
+    calibrated: { H: number; pUp: number; dir: "BUY" | "SELL" | "HOLD"; prob: number; thr: number; oos: { trades: number; wr: number; lo95: number; randomP: number; from: number; to: number } }[];
+    families: { id: string; name: string; lean: 1 | -1 | 0; text: string }[];
+    blockers: string[];
+    summary: string;
+  } | null;
   technicalVerdict?: {
     direction: "BUY" | "SELL" | "HOLD";
     lean?: "BUY" | "SELL" | "NEUTRAL";   // weighted technical side before the gates
@@ -968,7 +982,7 @@ function ModelCard({ provider, result, isLoading }: {
 // The answer most models agree on — a tie is NOT a consensus, at least 2
 // models must answer, and the AI only CONFIRMS the technical analysis: it is
 // held if it contradicts the technical side or a filter gate forbids trading.
-function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalVerdict"]) {
+function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalVerdict"], dec?: TradingData["decision"]) {
   const available = results.filter(r => r.available && !r.error);
   const buys  = available.filter(r => r.signal === "BUY").length;
   const sells = available.filter(r => r.signal === "SELL").length;
@@ -980,6 +994,12 @@ function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalV
   const voters = available.filter(r => r.signal === decision);
   const avgConf = voters.length ? Math.round(voters.reduce((s, r) => s + r.confidence, 0) / voters.length) : 0;
   if (decision !== "HOLD" && available.length < 2) { note = "نموذج واحد فقط أجاب — التوافق يحتاج نموذجين على الأقل"; decision = "HOLD"; }
+  if (dec?.source === "calibrated") {
+    // A calibrated model decides; the AI can only confirm it or veto it.
+    if (dec.direction === "HOLD") { if (decision !== "HOLD") note = "النموذج المُعايَر: لا دخول — AI لا يستطيع فتح صفقة وحده"; decision = "HOLD"; }
+    else if (decision !== dec.direction) { if (available.length) note = `AI لم يؤكد قرار النموذج المُعايَر (${dec.direction === "BUY" ? "شراء" : "بيع"}) — رفض`; decision = "HOLD"; }
+    return { available, buys, sells, holds, decision, note, avgConf };
+  }
   if (decision !== "HOLD" && tv?.lean && tv.lean !== decision) {
     note = tv.lean === "NEUTRAL" ? "AI بلا تأكيد من التحليل الفني" : `AI يخالف التحليل الفني (${tv.lean === "BUY" ? "شراء" : "بيع"} ${tv.agreement ?? ""}%)`;
     decision = "HOLD";
@@ -988,9 +1008,20 @@ function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalV
 }
 
 // ─── Consensus Banner ─────────────────────────────────────────────────
-function ConsensusBanner({ results, news, verdict }: { results: AnalysisResult[]; news: EconomicNewsItem[]; verdict?: TradingData["technicalVerdict"] }) {
-  const { available, buys, sells, holds, decision: dominant, note, avgConf } = aiFinalDecision(results, verdict);
-  if (available.length === 0) return null;
+function ConsensusBanner({ results, news, verdict, decision }: { results: AnalysisResult[]; news: EconomicNewsItem[]; verdict?: TradingData["technicalVerdict"]; decision?: TradingData["decision"] }) {
+  const { available, buys, sells, holds, decision: dominant, note, avgConf } = aiFinalDecision(results, verdict, decision);
+  const down = results.filter(r => !r.available || r.error);
+  if (available.length === 0) {
+    // Every model failed: say so plainly instead of showing nothing.
+    return (
+      <div className="rounded-2xl border border-amber-500/50 bg-amber-500/10 p-4 text-sm">
+        <div className="font-bold text-amber-300 mb-1">⚠️ الذكاء الاصطناعي غير متاح الآن — القرار أدناه فني فقط</div>
+        <ul className="text-xs text-white/70 space-y-0.5">
+          {down.map(r => <li key={r.provider}>• {r.providerName}: {(r.error || r.reasoning || "لا رد").slice(0, 120)}</li>)}
+        </ul>
+      </div>
+    );
+  }
 
   // Check for high-impact news warning
   const now = new Date();
@@ -1011,7 +1042,7 @@ function ConsensusBanner({ results, news, verdict }: { results: AnalysisResult[]
     >
       <div className="flex items-center gap-4 flex-wrap justify-center sm:justify-start">
         <div className="text-center">
-          <div className="text-xs text-muted-foreground mb-2">إجماع الذكاء الاصطناعي</div>
+          <div className="text-xs text-muted-foreground mb-2">مراجعة الذكاء الاصطناعي (تأكيد أو رفض فقط)</div>
           <SignalBadge signal={dominant} size="lg" />
           {note && <div className="mt-1 text-[11px] text-amber-400 max-w-[220px]">⛔ {note}</div>}
         </div>
@@ -1033,12 +1064,17 @@ function ConsensusBanner({ results, news, verdict }: { results: AnalysisResult[]
       </div>
 
       <div className="text-center sm:text-right">
-        <div className="text-xs text-muted-foreground mb-1">متوسط الثقة</div>
+        <div className="text-xs text-muted-foreground mb-1">اقتناع النماذج (ليست نسبة فوز)</div>
         <div className="text-2xl font-bold">{avgConf}%</div>
         <div className="flex items-center gap-1 text-xs text-muted-foreground mt-1">
           <Trophy className="w-3 h-3 text-amber-400" />
           {available.length}/{results.length} نماذج
         </div>
+        {down.length > 0 && (
+          <div className="mt-1 text-[11px] text-amber-400 max-w-[260px]">
+            {down.map(r => <div key={r.provider}>⚠️ {r.providerName}: {(r.error || r.reasoning || "لا رد").slice(0, 80)}</div>)}
+          </div>
+        )}
         {hasUrgentNews && (
           <div className="mt-2 text-xs text-red-400 flex items-center gap-1">
             <Newspaper className="w-3 h-3" /> خبر عالي التأثير قريب — تحذير
@@ -1508,7 +1544,7 @@ export default function TradingAnalysis() {
 
   const handleSendToTelegram = () => {
     if (!tradingData) return;
-    const { decision: dominant, avgConf } = aiFinalDecision(tradingData.results, tradingData.technicalVerdict);
+    const { decision: dominant, avgConf } = aiFinalDecision(tradingData.results, tradingData.technicalVerdict, tradingData.decision);
 
     telegramMut.mutate({
       pair: tradingData.pair,
@@ -1747,9 +1783,9 @@ export default function TradingAnalysis() {
               {tradingData && !analyzeMutation.isPending && tradingData.technicalVerdict && (
                 <div
                   className={`rounded-xl border-2 px-4 py-4 ${
-                    tradingData.technicalVerdict.direction === "BUY"
+                    (tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "BUY"
                       ? "bg-emerald-500/10 border-emerald-500/50"
-                      : tradingData.technicalVerdict.direction === "SELL"
+                      : (tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "SELL"
                       ? "bg-red-500/10 border-red-500/50"
                       : "bg-amber-500/10 border-amber-500/50"
                   }`}
@@ -1757,37 +1793,69 @@ export default function TradingAnalysis() {
                   <div className="flex items-center justify-between gap-3 mb-2">
                     <div className="flex items-center gap-2">
                       <span className="text-lg">⚙️</span>
-                      <span className="text-xs uppercase tracking-wide text-white/60">الحُكم الفني الآلي (مستقل عن الـ AI)</span>
+                      <span className="text-xs uppercase tracking-wide text-white/60">القرار الفني النهائي — بدون AI</span>
                     </div>
                     <div className="flex items-center gap-3">
                       <span
                         className={`text-lg font-extrabold ${
-                          tradingData.technicalVerdict.direction === "BUY"
+                          (tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "BUY"
                             ? "text-emerald-400"
-                            : tradingData.technicalVerdict.direction === "SELL"
+                            : (tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "SELL"
                             ? "text-red-400"
                             : "text-amber-400"
                         }`}
                       >
-                        {tradingData.technicalVerdict.direction === "BUY"
+                        {(tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "BUY"
                           ? "🟢 شراء"
-                          : tradingData.technicalVerdict.direction === "SELL"
+                          : (tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "SELL"
                           ? "🔴 بيع"
                           : "🟡 انتظار"}
                       </span>
-                      <span className="text-sm font-bold text-white/80 tabular-nums">ثقة {tradingData.technicalVerdict.confidence}%</span>
+                      <span className="text-sm font-bold text-white/80 tabular-nums">
+                        {(tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "HOLD" ? ""
+                          : tradingData.decision?.source === "calibrated" ? `نجاح مُقاس ${tradingData.decision.value}%`
+                          : `توافق ${tradingData.technicalVerdict.agreement ?? tradingData.technicalVerdict.confidence}% (ليست نسبة فوز)`}
+                      </span>
                     </div>
                   </div>
-                  <ul className="text-xs text-white/70 space-y-0.5 leading-relaxed">
-                    {tradingData.technicalVerdict.reasons.map((r, i) => (
-                      <li key={i}>• {r}</li>
-                    ))}
-                  </ul>
+                  {tradingData.decision && (
+                    <div className="mb-2 space-y-1">
+                      <div className="text-sm font-semibold text-white/90">{tradingData.decision.summary}</div>
+                      <div className="text-xs text-white/70">⌛ المدة: {tradingData.decision.expiryLabel ?? (tradingData.decision.H ? `${tradingData.decision.H} شمعة` : "غير مُعايَرة")}</div>
+                      <div className={`rounded-lg px-3 py-2 text-xs ${tradingData.decision.source === "calibrated" ? "bg-emerald-500/10 text-emerald-200" : "bg-white/5 text-white/70"}`}>
+                        {tradingData.decision.source === "calibrated" ? "🎯 " : "ℹ️ "}{tradingData.decision.valueLabel}
+                      </div>
+                    </div>
+                  )}
+                  {tradingData.decision?.families?.length ? (
+                    <div className="mb-2 space-y-1">
+                      <div className="text-[11px] uppercase tracking-wide text-white/50">الأدلة الخمس المستقلة</div>
+                      {tradingData.decision.families.map(f => (
+                        <div key={f.id} className="flex gap-2 text-xs leading-relaxed">
+                          <span>{f.lean > 0 ? "🟢" : f.lean < 0 ? "🔴" : "⚪"}</span>
+                          <span><b className="text-white/90">{f.name}:</b> <span className="text-white/70">{f.text}</span></span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {(tradingData.decision?.blockers?.length ?? 0) > 0 && (
+                    <ul className="mb-2 text-xs text-amber-300 space-y-0.5">
+                      {tradingData.decision!.blockers.map((b, i) => <li key={i}>⛔ {b}</li>)}
+                    </ul>
+                  )}
+                  <details className="text-xs text-white/60">
+                    <summary className="cursor-pointer select-none">تفاصيل القواعد الفنية</summary>
+                    <ul className="mt-1 space-y-0.5 leading-relaxed">
+                      {tradingData.technicalVerdict.reasons.map((r, i) => (
+                        <li key={i}>• {r}</li>
+                      ))}
+                    </ul>
+                  </details>
                 </div>
               )}
 
               {tradingData && !analyzeMutation.isPending && (
-                <ConsensusBanner results={tradingData.results} news={analysisNews} verdict={tradingData.technicalVerdict} />
+                <ConsensusBanner results={tradingData.results} news={analysisNews} verdict={tradingData.technicalVerdict} decision={tradingData.decision} />
               )}
 
               {tradingData && !analyzeMutation.isPending && (
@@ -1795,17 +1863,17 @@ export default function TradingAnalysis() {
                   pair={selectedPair}
                   currentPrice={tradingData.currentPrice}
                   timeframe={selectedTf}
-                  direction={tradingData.technicalVerdict?.direction}
-                  confidence={tradingData.technicalVerdict?.confidence}
+                  direction={(tradingData.decision?.direction ?? tradingData.technicalVerdict?.direction)}
+                  confidence={tradingData.decision?.value ?? tradingData.technicalVerdict?.confidence}
                   logging={journalLogMut.isPending}
                   onLog={(p) => journalLogMut.mutate({
                     pair: selectedPair,
                     timeframe: selectedTf,
-                    direction: (tradingData.technicalVerdict?.direction as "BUY" | "SELL"),
+                    direction: ((tradingData.decision?.direction ?? tradingData.technicalVerdict?.direction) as "BUY" | "SELL"),
                     entry: p.entry,
                     stopLoss: p.stopLoss,
                     takeProfit: p.takeProfit,
-                    confidence: tradingData.technicalVerdict?.confidence ?? 0,
+                    confidence: tradingData.decision?.value ?? tradingData.technicalVerdict?.confidence ?? 0,
                     source: "manual",
                   })}
                 />
@@ -1867,13 +1935,17 @@ export default function TradingAnalysis() {
                 </div>
               )}
 
-              {tradingData && !analyzeMutation.isPending && tradingData.strategySignals?.length > 0 && (
-                <StrategyPanel signals={tradingData.strategySignals} />
-              )}
-
-              {/* Filters + Economic News integrated together */}
-              {tradingData && !analyzeMutation.isPending && tradingData.filterResults?.length > 0 && (
-                <FilterPanel filters={tradingData.filterResults} news={analysisNews} />
+              {/* The 16 strategies and 4 filters are details behind the decision, not the decision */}
+              {tradingData && !analyzeMutation.isPending && (tradingData.strategySignals?.length > 0 || tradingData.filterResults?.length > 0) && (
+                <details className="rounded-2xl border border-border bg-card/50 p-3">
+                  <summary className="cursor-pointer select-none text-sm font-semibold">
+                    تفاصيل: {tradingData.strategySignals?.length ?? 0} استراتيجية و{tradingData.filterResults?.length ?? 0} فلاتر (مدخلات القرار، كثير منها يقيس الاتجاه نفسه)
+                  </summary>
+                  <div className="mt-3 space-y-4">
+                    {tradingData.strategySignals?.length > 0 && <StrategyPanel signals={tradingData.strategySignals} />}
+                    {tradingData.filterResults?.length > 0 && <FilterPanel filters={tradingData.filterResults} news={analysisNews} />}
+                  </div>
+                </details>
               )}
 
               {/* 3 AI Model Cards — Claude Opus 4 + Gemini Pro + DeepSeek */}

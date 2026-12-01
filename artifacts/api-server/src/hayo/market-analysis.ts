@@ -280,11 +280,16 @@ function calcStrategies(
     let sig: "BUY" | "SELL" | "NEUTRAL" = "NEUTRAL";
     let str = 0;
     const bbWidth = (bb.upper - bb.lower) / bb.middle * 100;
+    const trs = trueRanges(highs, lows, closes);
     const widthAtr = (end: number) => {           // band width at bar `end`, in ATRs of that time
       if (end < 20 || atr <= 0) return Infinity;
       const w = closes.slice(end - 19, end + 1), m = w.reduce((x, y) => x + y, 0) / 20;
       const sd = Math.sqrt(w.reduce((x, y) => x + (y - m) ** 2, 0) / 20);
-      return (4 * sd) / atr;
+      // ATR as it was at `end` (mean true range of the 14 bars ending there) —
+      // dividing a past width by TODAY's ATR flagged a squeeze after the expansion.
+      const tw = trs.slice(Math.max(0, end - 13), end + 1);
+      const atrThen = tw.length ? tw.reduce((x, y) => x + y, 0) / tw.length : atr;
+      return atrThen > 0 ? (4 * sd) / atrThen : Infinity;
     };
     let squeezeRecently = false;
     for (let k = 1; k <= 10 && !squeezeRecently; k++) squeezeRecently = widthAtr(n - k) < 2.5;
@@ -726,7 +731,7 @@ function calcStrategies(
 function calcFilters(
   price: number, sma20: number, sma50: number, sma200: number | null,
   rsi: number, atr: number, closes: number[],
-  opts: { market24x7?: boolean; highs?: number[]; lows?: number[] } = {},
+  opts: { market24x7?: boolean; highs?: number[]; lows?: number[]; atMs?: number } = {},
 ): FilterResult[] {
   const filters: FilterResult[] = [];
 
@@ -782,7 +787,8 @@ function calcFilters(
       passed: true, allowsBuy: true, allowsSell: true,
       desc: "سوق يعمل 24/7 — فلتر جلسات الفوركس لا ينطبق" });
   } else {
-    const h = new Date().getUTCHours();
+    const at = new Date(opts.atMs ?? Date.now());   // the analysed moment (a replay passes the bar's time)
+    const h = at.getUTCHours();
     const overlap  = h >= 13 && h < 16;
     const london   = h >= 8  && h < 16;
     const newYork  = h >= 13 && h < 21;
@@ -791,13 +797,43 @@ function calcFilters(
     const session  = overlap ? "تداخل London/NY 🔥" : london ? "جلسة London 🇬🇧" : newYork ? "جلسة New York 🇺🇸" : asian ? "جلسة آسيا 🌏" : "بين الجلسات";
     filters.push({ id: "session_filter", name: "فلتر الجلسة", emoji: "🕐",
       passed: active, allowsBuy: active, allowsSell: active,
-      desc: `${session} — UTC ${String(h).padStart(2, "0")}:${String(new Date().getUTCMinutes()).padStart(2, "0")} ${active ? "✅ جلسة نشطة" : "⚠️ خارج الجلسات الرئيسية"}` });
+      desc: `${session} — UTC ${String(h).padStart(2, "0")}:${String(at.getUTCMinutes()).padStart(2, "0")} ${active ? "✅ جلسة نشطة" : "⚠️ خارج الجلسات الرئيسية"}` });
   }
 
   return filters;
 }
 
+/**
+ * Every indicator, the 16 strategies and the 4 filters for one window of CLOSED
+ * candles (oldest first) — the exact computation the live bot runs on the
+ * candles it fetched, shared with the replay/backtest so both see the same
+ * numbers. `atMs` = the analysed moment (session filter); defaults to now.
+ */
+function analyzeWindow(
+  c: { open: number; high: number; low: number; close: number; volume?: number; time?: number | string }[],
+  opts: { market24x7?: boolean; atMs?: number } = {},
+) {
+  const closes = c.map(x => x.close), highs = c.map(x => x.high), lows = c.map(x => x.low);
+  const opens = c.map(x => x.open), volumes = c.map(x => x.volume ?? 0);
+  const price  = closes[closes.length - 1];
+  const RSI    = calcRSI(closes);
+  const SMA20  = calcSMA(closes, 20);
+  const SMA50  = calcSMA(closes, 50);
+  const SMA200 = closes.length >= 200 ? calcSMA(closes, 200) : null;
+  const MACD   = calcMACD(closes);
+  const BB     = calcBB(closes);
+  const ATR    = calcATR(highs, lows, closes);
+  const STOCH  = calcStochastic(closes, highs, lows);
+  const WILLR  = calcWilliamsR(closes, highs, lows);
+  const PIVOTS = calcPivotPoints(highs, lows, closes, c.map(x => x.time ?? ""));
+  const ADX    = calcADX(highs, lows, closes);
+  const strategies = calcStrategies(closes, highs, lows, SMA20, SMA50, SMA200, RSI, MACD, BB, ATR, STOCH, WILLR, ADX, PIVOTS, opens, volumes);
+  const filters    = calcFilters(price, SMA20, SMA50, SMA200, RSI, ATR, closes, { highs, lows, market24x7: opts.market24x7, atMs: opts.atMs });
+  return { price, RSI, SMA20, SMA50, SMA200, MACD, BB, ATR, STOCH, WILLR, PIVOTS, ADX, strategies, filters, closes, highs, lows, opens, volumes };
+}
+
 export {
+  analyzeWindow,
   calcSMA, calcEMA, calcRSI, calcMACD, calcBB, calcATR, calcStochastic,
   calcWilliamsR, calcPivotPoints, calcADX, calcStrategies, calcFilters,
   spreadCostPct, TYPICAL_SPREAD, toUtcMs,
