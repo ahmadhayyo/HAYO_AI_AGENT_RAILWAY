@@ -112,9 +112,13 @@ interface TradingData {
   };
   technicalVerdict?: {
     direction: "BUY" | "SELL" | "HOLD";
+    lean?: "BUY" | "SELL" | "NEUTRAL";   // weighted technical side before the gates
     score: number;
     confidence: number;
+    agreement?: number;
     reasons: string[];
+    gates?: string[];                    // facts that forbid any trade now
+    blockers?: string[];
   };
   results: AnalysisResult[];
 }
@@ -960,15 +964,33 @@ function ModelCard({ provider, result, isLoading }: {
   );
 }
 
-// ─── Consensus Banner ─────────────────────────────────────────────────
-function ConsensusBanner({ results, news }: { results: AnalysisResult[]; news: EconomicNewsItem[] }) {
+// ─── Final AI decision (same rules as the Telegram bot) ────────────────
+// The answer most models agree on — a tie is NOT a consensus, at least 2
+// models must answer, and the AI only CONFIRMS the technical analysis: it is
+// held if it contradicts the technical side or a filter gate forbids trading.
+function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalVerdict"]) {
   const available = results.filter(r => r.available && !r.error);
-  if (available.length === 0) return null;
   const buys  = available.filter(r => r.signal === "BUY").length;
   const sells = available.filter(r => r.signal === "SELL").length;
   const holds = available.filter(r => r.signal === "HOLD").length;
-  const dominant = buys >= sells && buys >= holds ? "BUY" : sells >= buys && sells >= holds ? "SELL" : "HOLD";
-  const avgConf = Math.round(available.reduce((s, r) => s + r.confidence, 0) / available.length);
+  const top = Math.max(buys, sells, holds);
+  const leaders = (["BUY", "SELL", "HOLD"] as const).filter((k, i) => [buys, sells, holds][i] === top);
+  let decision: "BUY" | "SELL" | "HOLD" = available.length === 0 || leaders.length > 1 ? "HOLD" : leaders[0];
+  let note = available.length > 0 && leaders.length > 1 ? "تعادل في الأصوات — لا توافق" : "";
+  const voters = available.filter(r => r.signal === decision);
+  const avgConf = voters.length ? Math.round(voters.reduce((s, r) => s + r.confidence, 0) / voters.length) : 0;
+  if (decision !== "HOLD" && available.length < 2) { note = "نموذج واحد فقط أجاب — التوافق يحتاج نموذجين على الأقل"; decision = "HOLD"; }
+  if (decision !== "HOLD" && tv?.lean && tv.lean !== decision) {
+    note = tv.lean === "NEUTRAL" ? "AI بلا تأكيد من التحليل الفني" : `AI يخالف التحليل الفني (${tv.lean === "BUY" ? "شراء" : "بيع"} ${tv.agreement ?? ""}%)`;
+    decision = "HOLD";
+  } else if (decision !== "HOLD" && tv?.gates?.length) { note = tv.gates[0]; decision = "HOLD"; }
+  return { available, buys, sells, holds, decision, note, avgConf };
+}
+
+// ─── Consensus Banner ─────────────────────────────────────────────────
+function ConsensusBanner({ results, news, verdict }: { results: AnalysisResult[]; news: EconomicNewsItem[]; verdict?: TradingData["technicalVerdict"] }) {
+  const { available, buys, sells, holds, decision: dominant, note, avgConf } = aiFinalDecision(results, verdict);
+  if (available.length === 0) return null;
 
   // Check for high-impact news warning
   const now = new Date();
@@ -991,6 +1013,7 @@ function ConsensusBanner({ results, news }: { results: AnalysisResult[]; news: E
         <div className="text-center">
           <div className="text-xs text-muted-foreground mb-2">إجماع الذكاء الاصطناعي</div>
           <SignalBadge signal={dominant} size="lg" />
+          {note && <div className="mt-1 text-[11px] text-amber-400 max-w-[220px]">⛔ {note}</div>}
         </div>
         <div className="h-12 w-px bg-border hidden sm:block" />
         <div className="flex gap-4 text-sm">
@@ -1485,12 +1508,7 @@ export default function TradingAnalysis() {
 
   const handleSendToTelegram = () => {
     if (!tradingData) return;
-    const available = tradingData.results.filter(r => r.available && !r.error);
-    const buys  = available.filter(r => r.signal === "BUY").length;
-    const sells = available.filter(r => r.signal === "SELL").length;
-    const holds = available.filter(r => r.signal === "HOLD").length;
-    const dominant = buys >= sells && buys >= holds ? "BUY" : sells >= buys && sells >= holds ? "SELL" : "HOLD";
-    const avgConf = Math.round(available.reduce((s, r) => s + r.confidence, 0) / (available.length || 1));
+    const { decision: dominant, avgConf } = aiFinalDecision(tradingData.results, tradingData.technicalVerdict);
 
     telegramMut.mutate({
       pair: tradingData.pair,
@@ -1769,7 +1787,7 @@ export default function TradingAnalysis() {
               )}
 
               {tradingData && !analyzeMutation.isPending && (
-                <ConsensusBanner results={tradingData.results} news={analysisNews} />
+                <ConsensusBanner results={tradingData.results} news={analysisNews} verdict={tradingData.technicalVerdict} />
               )}
 
               {tradingData && !analyzeMutation.isPending && (
