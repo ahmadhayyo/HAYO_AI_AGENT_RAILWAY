@@ -9,6 +9,8 @@
  * the TwelveData convention ("EUR/USD", "XAU/USD", "BTC/USD", "DJIA", "CL").
  */
 
+import { startLiveFeed, liveTick } from "./live-feed";
+
 // TwelveData symbol → OANDA instrument (no crypto on OANDA → skipped, caught by Yahoo)
 const OANDA_INSTRUMENT: Record<string, string> = {
   "EUR/USD": "EUR_USD", "USD/JPY": "USD_JPY", "GBP/USD": "GBP_USD", "GBP/JPY": "GBP_JPY",
@@ -65,14 +67,15 @@ export async function fetchFromOanda(symbol: string, interval: string, outputsiz
   if (!token || !inst || !gran) return null;
   const env = (process.env.OANDA_ENV || "practice").toLowerCase();
   const base = env === "live" ? "https://api-fxtrade.oanda.com/v3" : "https://api-fxpractice.oanda.com/v3";
-  const url = `${base}/instruments/${inst}/candles?granularity=${gran}&count=${Math.min(outputsize, 500)}&price=M`;
+  // BID candles, like the MT4 chart and the live stream (max 5000 per request).
+  const url = `${base}/instruments/${inst}/candles?granularity=${gran}&count=${Math.min(outputsize, 5000)}&price=B`;
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000) });
   if (!res.ok) return null;
   const j = await res.json() as any;
   if (!Array.isArray(j?.candles) || j.candles.length === 0) return null;
   const values = j.candles
-    .filter((c: any) => c.mid && c.complete !== false)
-    .map((c: any) => ({ datetime: c.time, open: c.mid.o, high: c.mid.h, low: c.mid.l, close: c.mid.c, volume: String(c.volume ?? 0) }))
+    .filter((c: any) => c.bid && c.complete !== false)
+    .map((c: any) => ({ datetime: c.time, open: c.bid.o, high: c.bid.h, low: c.bid.l, close: c.bid.c, volume: String(c.volume ?? 0) }))
     .reverse(); // OANDA is oldest-first → TwelveData is newest-first
   if (values.length === 0) return null;
   return { status: "ok", values, meta: { source: "oanda" } };
@@ -133,6 +136,10 @@ function aggregateBars(rows: any[], ms: number): any[] {
 const BINANCE_SYMBOL: Record<string, string> = { "BTC/USD": "BTCUSDT", "ETH/USD": "ETHUSDT" };
 
 export async function fetchRealtimePrice(symbol: string, opts: { skipTwelveData?: boolean } = {}): Promise<{ price: number; source: string } | null> {
+  // Live stream first (OANDA for FX/metals/indices, Binance for crypto) — real ticks, no polling.
+  startLiveFeed();
+  const lt = liveTick(symbol);
+  if (lt) return { price: lt.price, source: lt.source };
   // 0) Crypto → Binance spot: matches the BINANCE:*USDT TradingView chart EXACTLY.
   try {
     const b = BINANCE_SYMBOL[symbol];
