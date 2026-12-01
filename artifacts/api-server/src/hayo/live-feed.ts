@@ -170,15 +170,25 @@ async function runOandaStream(): Promise<void> {
 
 // ─── Deriv public WebSocket (ticks + candles, no account) ─────────────
 let derivWs: WebSocket | null = null;
-let derivReq = 1;
-const derivPending = new Map<number, { resolve: (m: any) => void; timer: ReturnType<typeof setTimeout> }>();
+// Candle requests are sent one at a time and matched by msg_type — no req_id
+// in the body (the new API rejects fields it does not know).
+let derivCandleWaiter: ((m: any) => void) | null = null;
+let derivCandleChain: Promise<unknown> = Promise.resolve();
 const derivErrLogged = new Set<string>();
-// Deriv's public endpoints (same protocol); on failure the next one is tried.
+// Deriv's public market-data endpoints. The legacy v3 hosts (ws.derivws.com …)
+// now answer every handshake with HTTP 520; the new API's public socket speaks
+// the same JSON (ticks / ticks_history / ping). app_id goes in the query only —
+// the new API rejects it in request bodies. On failure the next one is tried.
 let derivHostIdx = 0;
 function derivUrl(): string {
   if (process.env.DERIV_WS_URL) return process.env.DERIV_WS_URL;
-  const hosts = ["ws.derivws.com", "ws.binaryws.com", "green.derivws.com", "blue.derivws.com"];
-  return `wss://${hosts[derivHostIdx % hosts.length]}/websockets/v3?app_id=${process.env.DERIV_APP_ID || "1089"}&l=EN`;
+  const appId = process.env.DERIV_APP_ID || "1089";
+  const urls = [
+    `wss://api.derivws.com/trading/v1/options/ws/public?app_id=${appId}`,
+    `wss://api.derivws.com/trading/v1/options/ws/public`,
+    `wss://ws.derivws.com/websockets/v3?app_id=${appId}`,
+  ];
+  return urls[derivHostIdx % urls.length];
 }
 let derivFailLoggedAt = 0;
 function logDerivFailure(msg: string): void {
@@ -206,7 +216,7 @@ async function runDeriv(): Promise<void> {
       const url = derivUrl();
       let opened = false;
       try {
-        ws = new WebSocket(url, { handshakeTimeout: 10_000, headers: { Origin: "https://app.deriv.com", "User-Agent": "Mozilla/5.0" } });
+        ws = new WebSocket(url, { handshakeTimeout: 10_000 });
       } catch (e: any) { state.lastError = String(e?.message || e); logDerivFailure(`connect error (${url.split("?")[0]}): ${state.lastError}`); derivHostIdx++; done(); return; }
       derivWs = ws;
       state.deriv = "connecting";
@@ -218,7 +228,7 @@ async function runDeriv(): Promise<void> {
       const finish = () => {
         clearInterval(ping); clearInterval(resub); clearInterval(watchdog);
         if (derivWs === ws) derivWs = null;
-        for (const [id, p] of derivPending) { clearTimeout(p.timer); p.resolve({ error: { code: "Disconnected" } }); derivPending.delete(id); }
+        if (derivCandleWaiter) { const w = derivCandleWaiter; derivCandleWaiter = null; w({ error: { code: "Disconnected" } }); }
         done();
       };
       ws.on("open", () => {
@@ -230,8 +240,9 @@ async function runDeriv(): Promise<void> {
       ws.on("message", (raw) => {
         lastMsg = Date.now();
         let m: any; try { m = JSON.parse(raw.toString()); } catch { return; }
-        const pending = typeof m.req_id === "number" ? derivPending.get(m.req_id) : undefined;
-        if (pending) { clearTimeout(pending.timer); derivPending.delete(m.req_id); pending.resolve(m); return; }
+        if (derivCandleWaiter && (m.msg_type === "candles" || m.msg_type === "history" || (m.error && (m.echo_req?.ticks_history || m.msg_type === "ticks_history")))) {
+          const w = derivCandleWaiter; derivCandleWaiter = null; w(m); return;
+        }
         if (m.error) {
           const key = `${m.echo_req?.ticks ?? m.msg_type}:${m.error.code}`;
           if (!derivErrLogged.has(key)) { derivErrLogged.add(key); console.warn(`[LiveFeed] Deriv ${key}: ${m.error.message}`); }
@@ -267,14 +278,17 @@ const DERIV_GRAN: Record<string, number> = { "1min": 60, "5min": 300, "15min": 9
 export async function fetchDerivCandles(symbol: string, interval: string, outputsize: number): Promise<{ status: "ok"; values: any[]; meta: { source: string } } | null> {
   const d = DERIV_SYMBOL[symbol], g = DERIV_GRAN[interval];
   if (!d || !g || state.deriv !== "streaming") return null;
-  const req_id = derivReq++;
-  const res: any = await new Promise(resolve => {
-    const timer = setTimeout(() => { derivPending.delete(req_id); resolve(null); }, 10_000);
-    derivPending.set(req_id, { resolve, timer });
-    if (!derivSend({ ticks_history: d, end: "latest", count: Math.min(Math.max(outputsize, 1), 5000), style: "candles", granularity: g, req_id })) {
-      clearTimeout(timer); derivPending.delete(req_id); resolve(null);
+  const run = () => new Promise<any>(resolve => {
+    const timer = setTimeout(() => { if (derivCandleWaiter === done) derivCandleWaiter = null; resolve(null); }, 10_000);
+    const done = (m: any) => { clearTimeout(timer); resolve(m); };
+    derivCandleWaiter = done;
+    if (!derivSend({ ticks_history: d, end: "latest", count: Math.min(Math.max(outputsize, 1), 5000), style: "candles", granularity: g })) {
+      clearTimeout(timer); derivCandleWaiter = null; resolve(null);
     }
   });
+  const p = derivCandleChain.then(run, run);
+  derivCandleChain = p.catch(() => undefined);
+  const res: any = await p;
   if (!res || res.error || !Array.isArray(res.candles) || res.candles.length === 0) {
     if (res?.error) {
       const key = `candles:${d}:${res.error.code}`;

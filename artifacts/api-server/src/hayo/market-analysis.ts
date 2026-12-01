@@ -250,9 +250,10 @@ function calcStrategies(
   {
     let sig: "BUY" | "SELL" | "NEUTRAL" = "NEUTRAL";
     let str = 0;
+    let full = false;                       // all three averages aligned (not just 20/50)
     if (sma200) {
-      if (price > sma20 && sma20 > sma50 && sma50 > sma200) { sig = "BUY";  str = 88; }
-      else if (price < sma20 && sma20 < sma50 && sma50 < sma200) { sig = "SELL"; str = 88; }
+      if (price > sma20 && sma20 > sma50 && sma50 > sma200) { sig = "BUY";  str = 88; full = true; }
+      else if (price < sma20 && sma20 < sma50 && sma50 < sma200) { sig = "SELL"; str = 88; full = true; }
       else if (price > sma20 && sma20 > sma50) { sig = "BUY";  str = 65; }
       else if (price < sma20 && sma20 < sma50) { sig = "SELL"; str = 65; }
     } else {
@@ -261,8 +262,12 @@ function calcStrategies(
     }
     signals.push({ id: "trend_following", name: "تتبع الاتجاه", emoji: "🎯",
       signal: sig, strength: str,
-      desc: sig === "BUY" ? "المتوسطات المتحركة في تصاعد متوافق (SMA20>50>200)" :
-            sig === "SELL" ? "المتوسطات المتحركة في تراجع متوافق (SMA20<50<200)" :
+      desc: sig === "BUY" ? (full ? "المتوسطات المتحركة في تصاعد متوافق (السعر>SMA20>50>200)"
+              : sma200 && sma50 < sma200 ? "صعود قصير المدى (السعر>SMA20>SMA50) لكن تحت SMA200 — عكس الاتجاه الرئيسي"
+              : "صعود قصير المدى (السعر>SMA20>SMA50)") :
+            sig === "SELL" ? (full ? "المتوسطات المتحركة في تراجع متوافق (السعر<SMA20<50<200)"
+              : sma200 && sma50 > sma200 ? "هبوط قصير المدى (السعر<SMA20<SMA50) لكن فوق SMA200 — عكس الاتجاه الرئيسي"
+              : "هبوط قصير المدى (السعر<SMA20<SMA50)") :
             "لا توافق واضح بين المتوسطات المتحركة" });
   }
 
@@ -595,15 +600,16 @@ function calcStrategies(
     const extremeIsCurrent = (up ? hiI : loI) >= n - 1; // still extending: nothing to retrace yet
     if (range > 0 && atr > 0 && range >= 3 * atr && !extremeIsCurrent) {
       const fib = (r: number) => (up ? hi - range * r : lo + range * r);
+      const leg = up ? `${fmtP(lo)}→${fmtP(hi)}` : `${fmtP(hi)}→${fmtP(lo)}`;   // in the leg's direction
       const z382 = fib(0.382), z50 = fib(0.5), z618 = fib(0.618), z786 = fib(0.786);
       const inGolden = up ? price <= z50 && price >= z618 : price >= z50 && price <= z618;
       const nearGolden = Math.min(Math.abs(price - z50), Math.abs(price - z618)) <= 0.3 * atr;
       const invalid = up ? price < z786 : price > z786;
       if (!invalid && (inGolden || nearGolden)) {
         sig = up ? "BUY" : "SELL"; str = inGolden ? 78 : 66;
-        desc = `تصحيح إلى المنطقة الذهبية لاندفاع ${up ? "صاعد" : "هابط"} (${fmtP(lo)}→${fmtP(hi)}): 0.5=${fmtP(z50)} · 0.618=${fmtP(z618)} — احتمال استمرار الاتجاه`;
+        desc = `تصحيح إلى المنطقة الذهبية لاندفاع ${up ? "صاعد" : "هابط"} (${leg}): 0.5=${fmtP(z50)} · 0.618=${fmtP(z618)} — احتمال استمرار الاتجاه`;
       } else {
-        desc = `اندفاع ${up ? "صاعد" : "هابط"} ${fmtP(lo)}→${fmtP(hi)} | 0.382=${fmtP(z382)} · 0.5=${fmtP(z50)} · 0.618=${fmtP(z618)}${invalid ? " — تجاوز 0.786 (الإعداد ملغى)" : ""}`;
+        desc = `اندفاع ${up ? "صاعد" : "هابط"} ${leg} | 0.382=${fmtP(z382)} · 0.5=${fmtP(z50)} · 0.618=${fmtP(z618)}${invalid ? " — تجاوز 0.786 (الإعداد ملغى)" : ""}`;
       }
     } else if (range > 0 && extremeIsCurrent) {
       desc = "السعر عند طرف الاندفاع الحالي — لا تصحيح بعد";
