@@ -182,11 +182,11 @@ async function evaluateSignalJournal(): Promise<void> {
       const created = new Date(s.createdAt).getTime();
       // Binary option: graded ONLY by where price is at expiry vs. entry.
       // Win pays BINARY_PAYOUT (R = +payout), loss costs the stake (R = -1).
-      // 5RSI OTC: graded like the indicator's own ledger, by candle colour —
+      // HAYO ULTIMATE FUSION: graded like the indicator's own ledger, by candle colour —
       // the NEXT candle after the alert (sent in the signal candle's last
       // seconds), then ×2 on the one after (G1), then ×4 (G2). R is the net of
       // that martingale sequence.
-      if (s.source === "tg-rsi5") {
+      if (s.source === "tg-fusion") {
         const tfMs = TF_MS[timeframe] ?? 6e4;
         const seq = candles.filter(c => c.time > created).sort((a, b) => a.time - b.time);
         if (seq.length && seq[0].time - created <= tfMs) {

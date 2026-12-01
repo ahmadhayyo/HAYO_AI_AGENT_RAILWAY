@@ -13,7 +13,7 @@ import { fetchOhlcFallback, dropFormingCandle, assessData, fetchRealtimePrice } 
 import { weightedVerdict, WEIGHT_MODELS, type WeightedVerdict } from "../hayo/weights-model";
 import { lastBarBoxOrTrap, lastBarTrap } from "../hayo/liquidity-trap";
 import { lastBarTmaSrSignal, type TmaSrBar } from "../hayo/tma-sr-strategy";
-import { lastBarRsi5Signal, RSI5_HTF, type Rsi5Bar } from "../hayo/rsi5-otc";
+import { lastBarFusionSignal, FUSION_HTF, fusionWarmup, normalizeFusion, DEFAULT_FUSION, FUSION_LIMITS, type FusionBar, type FusionSettings } from "../hayo/hayo-fusion";
 import { decideSignal, trapAgreement, TRAP_POLICY, WEIGHTS_MIN_GRADE, minGradeFor, setFastGradeOverride, type MinGrade } from "../hayo/signal-policy";
 import { runRecentBacktest, winRate, netStakes, margin95, type BacktestResult } from "../hayo/recent-backtest";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
@@ -63,8 +63,8 @@ interface TfConfig { interval: string; outputsize: number; label: string }
 const TIMEFRAMES: Record<string, TfConfig> = {
   "1m":  { interval: "1min",  outputsize: 900, label: "1 دقيقة"  }, // MTF TMA/SR history + liquidity-trap warm-up
   "5m":  { interval: "5min",  outputsize: 450, label: "5 دقائق"  },
-  "15m": { interval: "15min", outputsize: 300, label: "15 دقيقة" },
-  "30m": { interval: "30min", outputsize: 450, label: "30 دقيقة" }, // 5RSI: 200-bar band + warm-up
+  "15m": { interval: "15min", outputsize: 450, label: "15 دقيقة" },
+  "30m": { interval: "30min", outputsize: 450, label: "30 دقيقة" }, // HAYO FUSION: RSI band + warm-up
   "1h":  { interval: "1h",    outputsize: 450, label: "ساعة"     },
   "4h":  { interval: "4h",    outputsize: 450, label: "4 ساعات"  },
   "1d":  { interval: "1day",  outputsize: 450, label: "يومي"     },
@@ -84,8 +84,9 @@ interface AutoConfig {
   binaryUseWeights: boolean;   // optionally add the legacy weighting strategy to the two indicator engines
   binaryUseTmaSr: boolean;     // Engine 1 (TMA + S/R). Off: 50.5% on 1,706 live signals regraded at expiry
   binaryUseBox: boolean;       // breaker-box entries. Off: 39–50%; only its liquidity-trap reversal has an edge
-  binaryUseRsi5: boolean;      // main engine: the owner's 5RSI OTC indicator (1 candle + martingale G1/G2)
-  binaryUseTrap: boolean;      // liquidity-trap reversal (optional since 5RSI became the main engine)
+  binaryUseFusion: boolean;    // main engine: the owner's HAYO ULTIMATE FUSION indicator (1 candle + G1/G2)
+  binaryUseTrap: boolean;      // liquidity-trap reversal (optional since HAYO FUSION became the main engine)
+  fusion: FusionSettings;      // HAYO ULTIMATE FUSION inputs (same as the indicator's control panel)
 }
 
 const defaultAutoConfig: AutoConfig = {
@@ -101,8 +102,9 @@ const defaultAutoConfig: AutoConfig = {
   binaryUseWeights: false,
   binaryUseTmaSr: false,
   binaryUseBox: false,
-  binaryUseRsi5: true,
+  binaryUseFusion: true,
   binaryUseTrap: false,
+  fusion: normalizeFusion(DEFAULT_FUSION),
 };
 /**
  * Liquidity-trap session gate (UTC hours), 1m/5m only. Replay of 14 FX/metal
@@ -276,7 +278,8 @@ function autoMenuKeyboard(): TelegramBot.InlineKeyboardMarkup {
           { text: `${c.binaryExpiry===7?"✅ ":""}7`, callback_data: "auto:exp:7" },
           { text: `${c.binaryExpiry===10?"✅ ":""}10 شموع`, callback_data: "auto:exp:10" },
         ],
-        [{ text: `${c.binaryUseRsi5 ? "✅" : "⬜"} 🎯 المحرك الأساسي: 5RSI OTC (شمعة + مضاعفتان)`, callback_data: "auto:binrsi5:toggle" }],
+        [{ text: `${c.binaryUseFusion ? "✅" : "⬜"} 🎯 المحرك الأساسي: HAYO ULTIMATE FUSION`, callback_data: "auto:binfusion:toggle" }],
+        [{ text: "⚙️ إعدادات HAYO ULTIMATE FUSION", callback_data: "fus:menu" }],
         [{ text: `${c.binaryUseTrap ? "✅ فخ السيولة مفعّل" : "➕ تفعيل فخ السيولة"}`, callback_data: "auto:bintrap:toggle" }],
         [{ text: `${c.binaryUseTmaSr ? "✅ TMA/SR مفعّل" : "➕ تفعيل TMA/SR (50% — غير مُوصى)"}`, callback_data: "auto:bintmasr:toggle" }],
         [{ text: `${c.binaryUseBox ? "✅ الصناديق مفعّلة" : "➕ تفعيل الصناديق (≤50% — غير مُوصى)"}`, callback_data: "auto:binbox:toggle" }],
@@ -1287,7 +1290,7 @@ async function ownerUserId(): Promise<number | null> {
 
 const journalDedup = new Map<string, number>();
 async function journalRecommendation(pair: string, interval: string, rec: Recommendation, source: string, convergenceProfile?: string, extraNote?: string): Promise<number | null> {
-  const isBinary = source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-rsi5" || source === "tg-conv-bin" || source === "tg-conv-shadow";
+  const isBinary = source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-fusion" || source === "tg-conv-bin" || source === "tg-conv-shadow";
   if (rec.dir === "HOLD" || !isFinite(rec.entry) || (!isBinary && !isFinite(rec.sl))) return null;
   const key = `${pair}|${interval}|${rec.dir}|${source}`;
   const dedupMs = isBinary ? 60 * 1000 : 30 * 60 * 1000;
@@ -1464,6 +1467,46 @@ function backtestReport(results: BacktestResult[]): string {
 let autoScanRunning = false;
 let autoManualRunning = false;
 
+/**
+ * Every 20 graded HAYO ULTIMATE FUSION trades: their results (direct / G1 /
+ * G2 / final loss) and the running total, with the martingale net in stakes.
+ */
+async function fusionReport(bot: TelegramBot, chatId: number): Promise<void> {
+  const { getFusionClosedTrades, loadBotSetting, saveBotSetting } = await import("../hayo/db.js");
+  const rows = await getFusionClosedTrades();
+  const batches = Math.floor(rows.length / 20);
+  let done = await loadBotSetting<number>("fusionReportBatches");
+  if (typeof done !== "number") { await saveBotSetting("fusionReportBatches", batches); return; }
+  const tally = (list: typeof rows) => {
+    const step = (r: (typeof rows)[number]) => String(r.note ?? "").match(/;mg:(\w+)/)?.[1] ?? "";
+    const c = { g0: 0, g1: 0, g2: 0, l: 0, t: 0, net: 0 };
+    for (const r of list) {
+      const st = step(r); c.net += Number(r.outcomeR ?? 0);
+      if (st === "G0") c.g0++; else if (st === "G1") c.g1++; else if (st === "G2") c.g2++; else if (st === "T") c.t++; else c.l++;
+    }
+    return c;
+  };
+  const pct = (a: number, n: number) => (n ? `${(100 * a / n).toFixed(0)}%` : "—");
+  const sgn = (x: number) => `${x >= 0 ? "+" : ""}${x.toFixed(2)}`;
+  while (done < batches) {
+    const batch = tally(rows.slice(done * 20, done * 20 + 20));
+    const all = tally(rows.slice(0, (done + 1) * 20)), nAll = (done + 1) * 20 - all.t, nB = 20 - batch.t;
+    await sendHtmlSafe(bot, chatId, [
+      `📊 <b>HAYO ULTIMATE FUSION — نتائج الصفقات ${done * 20 + 1}–${done * 20 + 20}</b>`,
+      `✅ ربح مباشر: <b>${batch.g0}</b>`,
+      `🔁 ربح بالمضاعفة الأولى: <b>${batch.g1}</b>`,
+      `🔁 ربح بالمضاعفة الثانية: <b>${batch.g2}</b>`,
+      `❌ خسارة: <b>${batch.l}</b>${batch.t ? ` | ⚪ تعادل: ${batch.t}` : ""}`,
+      `🎯 الربح المباشر ${pct(batch.g0, nB)} | مع مضاعفتين ${pct(batch.g0 + batch.g1 + batch.g2, nB)}`,
+      `💰 الصافي: <b>${sgn(batch.net)}</b> رهان (عائد ${Math.round(BINARY_PAYOUT * 100)}%)`,
+      ``,
+      `📈 الإجمالي (${(done + 1) * 20} صفقة): مباشر ${pct(all.g0, nAll)} | مع مضاعفتين ${pct(all.g0 + all.g1 + all.g2, nAll)} | صافي ${sgn(all.net)} رهان`,
+    ].join("\n"));
+    done++;
+    await saveBotSetting("fusionReportBatches", done);
+  }
+}
+
 interface ScanSummary { checked: number; sent: number; busy?: boolean; lines: string[] }
 
 async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTimeLocal: Map<string, number>, manual = false): Promise<ScanSummary> {
@@ -1500,7 +1543,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             const fusionData = await fetchMarket(pair, TIMEFRAMES[tf]);
             summary.checked++;
             const bars = Array.isArray(fusionData.candles) ? fusionData.candles : [];
-            // 🎯 Main engine: the owner's 5RSI OTC indicator (causal port). Like the
+            // 🎯 Main engine: the owner's HAYO ULTIMATE FUSION indicator (causal port). Like the
             // indicator's pre-alert, it reads the FORMING candle in its last seconds
             // (the live price as its close — RSI and its bands use closes only) and
             // tells the owner to enter on the NEXT candle for 1 candle. The journal
@@ -1511,36 +1554,37 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             const closesInMs = formingMs + tfMs - Date.now();
             const live = fusionData as any;
             const livePx = Number(live.livePrice);
-            if (autoConfig.binaryUseRsi5 && !live.poorData && bars.length >= 230 && livePx > 0
+            const fusion = autoConfig.fusion;
+            if (autoConfig.binaryUseFusion && !live.poorData && bars.length >= fusionWarmup(fusion) + 2 && livePx > 0
                 && Date.now() - Number(live.liveAt) < 15_000
                 && lastClosedMs + tfMs === formingMs && closesInMs <= 20_000) {
-              const asRsiBars = (d: any): Rsi5Bar[] => (d?.candles || []).map((c: any) => ({
+              const asRsiBars = (d: any): FusionBar[] => (d?.candles || []).map((c: any) => ({
                 open: c.open, high: c.high, low: c.low, close: c.close, time: Number(c.time) * 1000,
               }));
               const prevClose = Number(bars[bars.length - 1].close);
               const chartBars = [...asRsiBars(fusionData), {
                 open: prevClose, high: Math.max(prevClose, livePx), low: Math.min(prevClose, livePx), close: livePx, time: formingMs,
               }];
-              const htfKey = RSI5_HTF[tf];
+              const htfKey = FUSION_HTF[tf];
               const htfData: any = htfKey && TIMEFRAMES[htfKey] ? await fetchMarket(pair, TIMEFRAMES[htfKey]).catch(() => null) : null;
-              const ev = lastBarRsi5Signal(chartBars, htfData && !htfData.poorData ? asRsiBars(htfData) : null);
-              const stratKey = `${key}:rsi5`;
+              const ev = lastBarFusionSignal(chartBars, htfData && !htfData.poorData ? asRsiBars(htfData) : null, fusion);
+              const stratKey = `${key}:fusion`;
               if (ev && fusionSignalSeenAt.get(stratKey) !== formingMs) {
                 fusionSignalSeenAt.set(stratKey, formingMs);
                 const rec: any = { dir: ev.dir, entry: livePx, sl: livePx, tp: livePx, conf: ev.votes * 20, expiry: 1 };
-                await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-rsi5", undefined,
-                  `5RSI;votes:${ev.votes};rsi:${ev.engines.join("+")}`);
+                await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-fusion", undefined,
+                  `FUSION;votes:${ev.votes};rsi:${ev.engines.join("+")}`);
                 // Plain alert only: pair, timeframe, direction, 1-candle expiry.
                 const isBuy = ev.dir === "BUY";
                 await sendHtmlSafe(bot, ownerChatId, [
-                  `🎯 <b>5RSI OTC</b>`,
+                  `🎯 <b>HAYO ULTIMATE FUSION</b>`,
                   `💱 ${PAIRS[pair].label} | ⏱ ${TIMEFRAMES[tf].label}`,
                   isBuy ? `🟢 <b>شراء (CALL)</b>` : `🔴 <b>بيع (PUT)</b>`,
                   `⏭ <b>NEXT CANDLE</b> — ادخل مع بداية الشمعة التالية`,
                   `⌛ المدة: شمعة واحدة (${tfMin} د)`,
                 ].join("\n"));
                 summary.sent++;
-                summary.lines.push(`🚨 ${label}: 5RSI — ${ev.dir === "BUY" ? "شراء" : "بيع"} (${ev.votes}/5) — أُرسلت`);
+                summary.lines.push(`🚨 ${label}: HAYO FUSION — ${ev.dir === "BUY" ? "شراء" : "بيع"} (${ev.votes}/5) — أُرسلت`);
               }
             }
             if (!(fusionData as any).poorData && bars.length >= 150 && (autoConfig.binaryUseTrap || autoConfig.binaryUseBox)) {
@@ -1698,6 +1742,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
       for (let p = queue.shift(); p !== undefined; p = queue.shift()) await scanPair(p);
     });
     await Promise.all(workers);
+    if (!manual) await fusionReport(bot, ownerChatId).catch(err => console.warn("[Fusion] report failed:", err?.message));
   } finally {
     if (manual) autoManualRunning = false; else autoScanRunning = false;
   }
@@ -1718,10 +1763,10 @@ function restartAutoScanner(bot: TelegramBot, ownerChatId: number, lastSignalTim
   const ms = interval * 60 * 1000;
   console.log(`[AutoScan] Started — interval ${interval}min, pairs: ${autoConfig.pairs.join(",")}, TFs: ${autoConfig.timeframes.join(",")}`);
   if (autoConfig.binary) {
-    // Binary scans are minute-aligned. With 5RSI: 8 s BEFORE each minute closes,
+    // Binary scans are minute-aligned. With HAYO FUSION: 8 s BEFORE each minute closes,
     // so its NEXT CANDLE alert lands before the entry candle opens. Otherwise
     // 3 s after a minute opens, so closed-candle signals reach its start.
-    const offset = autoConfig.binaryUseRsi5 ? -8_000 : 3_000;
+    const offset = autoConfig.binaryUseFusion ? -8_000 : 3_000;
     let delay = 60_000 - (Date.now() % 60_000) + offset;
     if (delay < 1_000) delay += 60_000;
     autoScanAlignTimer = setTimeout(() => {
@@ -1769,6 +1814,7 @@ async function loadPersistedBotSettings(): Promise<void> {
         ...defaultAutoConfig, ...a,
         pairs: Array.isArray(a.pairs) ? a.pairs.filter(p => PAIRS[p]) : defaultAutoConfig.pairs,
         timeframes: Array.isArray(a.timeframes) ? a.timeframes.filter(t => TIMEFRAMES[t]) : defaultAutoConfig.timeframes,
+        fusion: normalizeFusion(a.fusion),
       };
     }
     const c = await loadBotSetting<Partial<ConvergenceConfig>>("convergenceConfig");
@@ -2501,6 +2547,102 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
     }
   }
 
+  // ── HAYO ULTIMATE FUSION settings (same inputs as the indicator's panel) ──
+  /** chat → field waiting for a typed value (e.g. "rsi.1.len", "depth"). */
+  const fusionInput = new Map<number, string>();
+  const FUSION_LABELS: Record<string, string> = {
+    len: "طول RSI (RsiLength)", half: "نصف الطول (HalfLength)", dev: "فترة الانحراف (DevPeriod)", k: "الانحرافات (Deviations)",
+    depth: "عمق الاختراق (PenetrationDepth)", cooldown: "شموع التبريد (SameDirCooldown)",
+    trendEma: "EMA الترند (TrendEMA)", slopeBars: "شموع الميل (TrendSlopeBars)", strongSlope: "الترند القوي ATR (StrongSlopeATR)",
+    htfEma: "EMA الفريم الأعلى (HTFEMA)", srLookback: "شموع البحث (SRLookback)", srPivot: "قوة القمة/القاع (SRPivotStrength)",
+    srZone: "مسافة القرب ATR (SRZoneATR)", srBreak: "الكسر القوي ATR (SRBreakATR)",
+  };
+  const fusionFieldKey = (field: string) => field.match(/^rsi\.[1-5]\.(len|half|dev|k)$/)?.[1] ?? field;
+  const fusionFieldValue = (field: string): number => {
+    const m = field.match(/^rsi\.([1-5])\.(len|half|dev|k)$/);
+    return m ? (autoConfig.fusion.rsi[Number(m[1]) - 1] as any)[m[2]] : (autoConfig.fusion as any)[field];
+  };
+  /** Apply a typed value; returns an error message or null. */
+  function setFusionField(field: string, raw: string): string | null {
+    const key = fusionFieldKey(field), lim = FUSION_LIMITS[key];
+    if (!lim) return "إعداد غير معروف";
+    const v = Number(raw.replace(",", ".").trim());
+    if (!isFinite(v) || v < lim[0] || v > lim[1]) return `القيمة يجب أن تكون رقماً بين ${lim[0]} و ${lim[1]}`;
+    const f: any = { ...autoConfig.fusion, rsi: autoConfig.fusion.rsi.map(r => ({ ...r })) };
+    const m = field.match(/^rsi\.([1-5])\./);
+    if (m) f.rsi[Number(m[1]) - 1][key] = lim[2] ? Math.round(v) : v; else f[key] = lim[2] ? Math.round(v) : v;
+    autoConfig.fusion = normalizeFusion(f);
+    persistAutoConfig();
+    return null;
+  }
+  function fusionKeyboard(): TelegramBot.InlineKeyboardMarkup {
+    const f = autoConfig.fusion, mark = (on: boolean) => (on ? "✅ " : "");
+    const val = (field: string, label: string) => ({ text: `${label}: ${fusionFieldValue(field)}`, callback_data: `fus:set:${field}` });
+    return { inline_keyboard: [
+      [{ text: "━━ إعدادات RSI ━━", callback_data: "auto:noop" }],
+      [1, 2, 3, 4, 5].map(n => ({ text: `RSI ${n}`, callback_data: `fus:rsi:${n}` })),
+      [{ text: "━━ إعدادات الإشارات ━━", callback_data: "auto:noop" }],
+      [{ text: `${mark(f.signalMode === 1)}لمس أول`, callback_data: "fus:sig:1" },
+       { text: `${mark(f.signalMode === 2)}اختراق`, callback_data: "fus:sig:2" },
+       { text: `${mark(f.signalMode === 3)}اختراق عميق`, callback_data: "fus:sig:3" }],
+      [val("depth", "عمق الاختراق"), { text: f.requireAll ? "✅ الخمسة معاً" : "أي واحد من الخمسة", callback_data: "fus:all" }],
+      [{ text: `${mark(f.seqMode === 0)}تناوب`, callback_data: "fus:seq:0" },
+       { text: `${mark(f.seqMode === 1)}بلا تسلسل`, callback_data: "fus:seq:1" },
+       { text: `${mark(f.seqMode === 2)}حل وسط`, callback_data: "fus:seq:2" }],
+      [val("cooldown", "شموع التبريد")],
+      [{ text: "━━ فلتر الترند الذكي ━━", callback_data: "auto:noop" }],
+      [{ text: `${mark(f.trendGate === 0)}إيقاف`, callback_data: "fus:tg:0" },
+       { text: `${mark(f.trendGate === 1)}منع عكس القوي`, callback_data: "fus:tg:1" },
+       { text: `${mark(f.trendGate === 2)}مع الترند`, callback_data: "fus:tg:2" }],
+      [val("trendEma", "EMA"), val("slopeBars", "شموع الميل"), val("strongSlope", "قوي ATR")],
+      [{ text: `${f.useHtf ? "✅" : "⬜"} تأكيد الفريم الأعلى`, callback_data: "fus:htf" }, val("htfEma", "EMA الأعلى")],
+      [{ text: "━━ فلتر الدعم والمقاومة ━━", callback_data: "auto:noop" }],
+      [{ text: `${mark(f.srGate === 0)}إيقاف`, callback_data: "fus:sr:0" },
+       { text: `${mark(f.srGate === 1)}حماية`, callback_data: "fus:sr:1" },
+       { text: `${mark(f.srGate === 2)}صارم`, callback_data: "fus:sr:2" }],
+      [val("srLookback", "شموع البحث"), val("srPivot", "قوة القمة")],
+      [val("srZone", "القرب ATR"), val("srBreak", "الكسر ATR")],
+      [{ text: "↩️ الإعدادات الافتراضية", callback_data: "fus:reset" }, { text: "🔙 رجوع", callback_data: "auto:menu" }],
+    ] };
+  }
+  async function sendFusionMenu(chatId: number, editing?: number, rsiN?: number) {
+    const f = autoConfig.fusion;
+    const sig = f.signalMode === 1 ? "لمس أول" : f.signalMode === 2 ? "اختراق" : `اختراق عميق (${f.depth})`;
+    const seq = f.seqMode === 0 ? "تناوب" : f.seqMode === 1 ? "بلا تسلسل" : `حل وسط (${f.cooldown} شموع)`;
+    const tg = f.trendGate === 0 ? "إيقاف" : f.trendGate === 1 ? "منع الإشارة عكس ترند قوي" : "مع الترند فقط";
+    const sr = f.srGate === 0 ? "إيقاف" : f.srGate === 1 ? "حماية" : "صارم";
+    const text = rsiN ? [
+      `⚙️ <b>HAYO ULTIMATE FUSION — إعدادات RSI ${rsiN}</b>`,
+      ``, `اضغط على أي قيمة لتعديلها.`,
+    ].join("\n") : [
+      `⚙️ <b>HAYO ULTIMATE FUSION — الإعدادات</b>`,
+      ``,
+      `<b>===== RSI (الطول / النصف / الانحراف / المعامل) =====</b>`,
+      ...f.rsi.map((r, i) => `RSI ${i + 1}: <code>${r.len} / ${r.half} / ${r.dev} / ${r.k}</code>`),
+      `<b>===== الإشارات =====</b>`,
+      `النمط: ${sig} | ${f.requireAll ? "الخمسة معاً" : "أي واحد"} | التسلسل: ${seq}`,
+      `<b>===== فلتر الترند =====</b>`,
+      `${tg} | EMA ${f.trendEma} | ميل ${f.slopeBars} شموع | قوي ≥ ${f.strongSlope} ATR | الفريم الأعلى: ${f.useHtf ? `✅ EMA ${f.htfEma}` : "❌"}`,
+      `<b>===== الدعم والمقاومة =====</b>`,
+      `${sr} | بحث ${f.srLookback} | قوة ${f.srPivot} | قرب ${f.srZone} ATR | كسر ${f.srBreak} ATR`,
+      ``,
+      `<i>اضغط على أي إعداد لتعديله — يُحفظ ويُطبَّق فوراً على الإشارات التلقائية.</i>`,
+    ].join("\n");
+    const kb: TelegramBot.InlineKeyboardMarkup = rsiN ? { inline_keyboard: [
+      [{ text: `${FUSION_LABELS.len}: ${f.rsi[rsiN - 1].len}`, callback_data: `fus:set:rsi.${rsiN}.len` }],
+      [{ text: `${FUSION_LABELS.half}: ${f.rsi[rsiN - 1].half}`, callback_data: `fus:set:rsi.${rsiN}.half` }],
+      [{ text: `${FUSION_LABELS.dev}: ${f.rsi[rsiN - 1].dev}`, callback_data: `fus:set:rsi.${rsiN}.dev` }],
+      [{ text: `${FUSION_LABELS.k}: ${f.rsi[rsiN - 1].k}`, callback_data: `fus:set:rsi.${rsiN}.k` }],
+      [{ text: "🔙 رجوع", callback_data: "fus:menu" }],
+    ] } : fusionKeyboard();
+    try {
+      if (editing) await bot.editMessageText(text, { chat_id: chatId, message_id: editing, parse_mode: "HTML", reply_markup: kb });
+      else await bot.sendMessage(chatId, text, { parse_mode: "HTML", reply_markup: kb });
+    } catch (e: any) {
+      if (!String(e?.message).includes("not modified")) await bot.sendMessage(chatId, text, { parse_mode: "HTML", reply_markup: kb });
+    }
+  }
+
   // ── /start ─────────────────────────────────────────────────────
   // ═══════════════════════════════════════════════════════════════
   // HAYO Bridge Bot — Full Platform Control from Telegram
@@ -3077,9 +3219,32 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       await sendAutoMenu(chatId, msgId);
       return;
     }
-    if (data === "auto:binrsi5:toggle" || data === "auto:bintrap:toggle") {
-      if (data === "auto:binrsi5:toggle") {
-        autoConfig.binaryUseRsi5 = !autoConfig.binaryUseRsi5;
+    if (data.startsWith("fus:")) {
+      const f = autoConfig.fusion;
+      if (data.startsWith("fus:rsi:")) { await sendFusionMenu(chatId, msgId, Number(data.split(":")[2]) || 1); return; }
+      if (data.startsWith("fus:set:")) {
+        const field = data.slice("fus:set:".length), key = fusionFieldKey(field), lim = FUSION_LIMITS[key];
+        if (!lim) return;
+        fusionInput.set(chatId, field);
+        const rsiTag = field.startsWith("rsi.") ? ` — RSI ${field.split(".")[1]}` : "";
+        await bot.sendMessage(chatId, `✏️ <b>${FUSION_LABELS[key] ?? key}${rsiTag}</b>\nالقيمة الحالية: <code>${fusionFieldValue(field)}</code>\nأرسل القيمة الجديدة (من ${lim[0]} إلى ${lim[1]}):`, { parse_mode: "HTML" });
+        return;
+      }
+      if (data.startsWith("fus:sig:")) f.signalMode = Number(data.split(":")[2]) as 1 | 2 | 3;
+      if (data === "fus:all") f.requireAll = !f.requireAll;
+      if (data.startsWith("fus:seq:")) f.seqMode = Number(data.split(":")[2]) as 0 | 1 | 2;
+      if (data.startsWith("fus:tg:")) f.trendGate = Number(data.split(":")[2]) as 0 | 1 | 2;
+      if (data === "fus:htf") f.useHtf = !f.useHtf;
+      if (data.startsWith("fus:sr:")) f.srGate = Number(data.split(":")[2]) as 0 | 1 | 2;
+      if (data === "fus:reset") autoConfig.fusion = normalizeFusion(DEFAULT_FUSION);
+      else autoConfig.fusion = normalizeFusion(f);
+      persistAutoConfig();
+      await sendFusionMenu(chatId, msgId);
+      return;
+    }
+    if (data === "auto:binfusion:toggle" || data === "auto:bintrap:toggle") {
+      if (data === "auto:binfusion:toggle") {
+        autoConfig.binaryUseFusion = !autoConfig.binaryUseFusion;
         // the scan timing depends on it (8 s before vs 3 s after the minute)
         if (autoConfig.enabled) restartAutoScanner(bot, ownerChatId, lastSignalTimeLocal);
       } else autoConfig.binaryUseTrap = !autoConfig.binaryUseTrap;
@@ -3321,6 +3486,17 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       const chatId = msg.chat.id;
       const text = msg.text.trim();
       const bs = getBridgeSession(chatId);
+
+      // HAYO ULTIMATE FUSION setting waiting for a typed value
+      const fusionField = fusionInput.get(chatId);
+      if (fusionField) {
+        const err = setFusionField(fusionField, text);
+        if (err) { await bot.sendMessage(chatId, `❌ ${err}\nأرسل القيمة مرة أخرى:`); return; }
+        fusionInput.delete(chatId);
+        await bot.sendMessage(chatId, `✅ تم الحفظ: <code>${fusionFieldValue(fusionField)}</code>`, { parse_mode: "HTML" });
+        await sendFusionMenu(chatId, undefined, fusionField.startsWith("rsi.") ? Number(fusionField.split(".")[1]) : undefined);
+        return;
+      }
 
       // ═══ Bridge Mode Processing ═══
       if (bs.mode) {
