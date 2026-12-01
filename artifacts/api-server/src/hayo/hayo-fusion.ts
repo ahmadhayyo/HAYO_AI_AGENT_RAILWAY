@@ -182,7 +182,8 @@ function crossed(rsi: number, prev: number, level: number, upper: boolean, s: Fu
  * the chart slope alone.
  */
 export function detectFusionSignals(bars: FusionBar[], htf: FusionBar[] | null = null,
-  settings: FusionSettings = DEFAULT_FUSION, centered = false): FusionEvent[] {
+  settings: FusionSettings = DEFAULT_FUSION, centered = false,
+  latched: ReadonlyMap<number, 1 | -1> | null = null): FusionEvent[] {
   const s = settings, warm = fusionWarmup(s), n = bars.length;
   if (n < warm + 2) return [];
   const closes = bars.map(b => b.close);
@@ -215,6 +216,15 @@ export function detectFusionSignals(bars: FusionBar[], htf: FusionBar[] | null =
   let lastBuy = -1e9, lastSell = -1e9, lastDir = 0, lastAt = -1e9;
   const need = s.requireAll ? s.rsi.length : 1;
   for (let i = warm; i < n; i++) {
+    // A dot the indicator already latched on this bar while it was forming
+    // (StoreSignal): it stays, counts for the sequence/cooldown, and the bar
+    // gets no other dot.
+    const held = latched?.get(bars[i].time ?? -1);
+    if (held) {
+      if (held === 1) lastBuy = i; else lastSell = i;
+      lastDir = held; lastAt = i;
+      continue;
+    }
     const bv: number[] = [], sv: number[] = [];
     eng.forEach((e, k) => {
       const r = e.rs[i], p = e.rs[i - 1];
@@ -238,8 +248,8 @@ export function detectFusionSignals(bars: FusionBar[], htf: FusionBar[] | null =
 
 /** Signal on the NEWEST bar, or null. */
 export function lastBarFusionSignal(bars: FusionBar[], htf: FusionBar[] | null = null,
-  settings: FusionSettings = DEFAULT_FUSION): FusionEvent | null {
-  const ev = detectFusionSignals(bars, htf, settings);
+  settings: FusionSettings = DEFAULT_FUSION, latched: ReadonlyMap<number, 1 | -1> | null = null): FusionEvent | null {
+  const ev = detectFusionSignals(bars, htf, settings, false, latched);
   const last = ev[ev.length - 1];
   return last && last.index === bars.length - 1 ? last : null;
 }

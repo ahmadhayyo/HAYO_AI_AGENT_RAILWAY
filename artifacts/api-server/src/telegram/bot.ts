@@ -131,6 +131,10 @@ const binaryBusyUntil = new Map<string, number>();
 // Fusion breaker-box/trap signals are deduplicated per strategy and closed bar;
 // each strategy has its own expiry lock so one engine never masks another.
 const fusionSignalSeenAt = new Map<string, number>();
+// Dots the indicator latched while their candle was forming (pair:tf → bar time → dir).
+// Like its StoreSignal: once shown a dot never disappears and it keeps counting
+// for the sequence/cooldown even if the closed candle no longer meets the rule.
+const fusionLatched = new Map<string, Map<number, 1 | -1>>();
 // A weights signal claims its pair+model until the trade expires, so two scans
 // running at once (manual + automatic, or convergence + auto) never send it twice.
 const weightedClaims = new Map<string, number>();
@@ -1580,10 +1584,16 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
               }];
               const htfKey = FUSION_HTF[tf];
               const htfData: any = htfKey && TIMEFRAMES[htfKey] ? await fetchMarket(pair, TIMEFRAMES[htfKey]).catch(() => null) : null;
-              const ev = lastBarFusionSignal(chartBars, htfData && !htfData.poorData ? asRsiBars(htfData) : null, fusion);
               const stratKey = `${key}:fusion`;
+              const latched = fusionLatched.get(stratKey) ?? new Map<number, 1 | -1>();
+              const ev = latched.has(formingMs) ? null
+                : lastBarFusionSignal(chartBars, htfData && !htfData.poorData ? asRsiBars(htfData) : null, fusion, latched);
               if (ev && fusionSignalSeenAt.get(stratKey) !== formingMs) {
                 fusionSignalSeenAt.set(stratKey, formingMs);
+                latched.set(formingMs, ev.dir === "BUY" ? 1 : -1);
+                const oldest = Number(chartBars[0]?.time) || 0;
+                for (const t of latched.keys()) if (t < oldest) latched.delete(t);
+                fusionLatched.set(stratKey, latched);
                 const rec: any = { dir: ev.dir, entry: livePx, sl: livePx, tp: livePx, conf: ev.votes * 20, expiry: 1 };
                 await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-fusion", undefined,
                   `FUSION;votes:${ev.votes};rsi:${ev.engines.join("+")}`);
@@ -1826,7 +1836,7 @@ function restartAutoScanner(bot: TelegramBot, ownerChatId: number, lastSignalTim
       // Dot mode: re-read the forming candle every 15 s and alert the moment
       // the signal appears (once per candle), like the indicator's alert dot.
       autoScanTimers.push(setTimeout(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, "pre"), 2_000));
-      autoScanTimers.push(setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, "pre"), 15_000));
+      autoScanTimers.push(setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, "pre"), 5_000));
     } else if (autoConfig.binaryUseFusion) aligned(-8_000, "pre");
     if (closedEngines || !autoConfig.binaryUseFusion) aligned(3_000, "post");
     return;
@@ -2684,7 +2694,7 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       `<b>===== الدعم والمقاومة =====</b>`,
       `${sr} | بحث ${f.srLookback} | قوة ${f.srPivot} | قرب ${f.srZone} ATR | كسر ${f.srBreak} ATR`,
       `<b>===== وقت الإرسال =====</b>`,
-      autoConfig.fusionAlertDot ? `⚡ لحظة ظهور النقطة (فحص كل 15 ثانية)` : `⏳ قبل إغلاق الشمعة بـ 8 ثوانٍ`,
+      autoConfig.fusionAlertDot ? `⚡ لحظة ظهور النقطة (فحص كل 5 ثوانٍ)` : `⏳ قبل إغلاق الشمعة بـ 8 ثوانٍ`,
       ``,
       `<i>اضغط على أي إعداد لتعديله — يُحفظ ويُطبَّق فوراً على الإشارات التلقائية.</i>`,
     ].join("\n");
