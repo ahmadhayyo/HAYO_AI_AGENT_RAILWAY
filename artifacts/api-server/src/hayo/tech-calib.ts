@@ -217,7 +217,7 @@ export function calibReport(c: TechCalib): string {
   return [
     `🎯 <b>معايرة نموذج الأدلة — ${c.tf} — مدة ${c.H} شمعة</b>`,
     `أزواج: ${c.oos.pairs.join("، ")}`,
-    `خارج العينة (${d(c.oos.from)} → ${d(c.oos.to)}): ${c.oos.trades} صفقة، فوز ${(c.oos.wr * 100).toFixed(1)}% (الحد الأدنى 95%: ${(c.oos.lo95 * 100).toFixed(1)}%) | التعادل ${(BREAK_EVEN * 100).toFixed(1)}%`,
+    `خارج العينة (${d(c.oos.from)} → ${d(c.oos.to)}): ${c.oos.trades} صفقة، فوز ${(c.oos.wr * 100).toFixed(1)}% (الحد الأدنى 95%: ${(c.oos.lo95 * 100).toFixed(1)}%؛ بعد تصحيح ${c.attempts} محاولة: ${(wilsonLo(c.oos.win, c.oos.trades, 0.05 / Math.max(1, c.attempts)) * 100).toFixed(1)}%) | التعادل ${(BREAK_EVEN * 100).toFixed(1)}%`,
     `مقابل اتجاه عشوائي: p=${c.oos.randomP.toFixed(3)} (تصحيح لـ ${c.attempts} محاولة معايرة خلال 30 يوماً) | Brier ${c.oos.brier.toFixed(4)} مقابل ${c.oos.brierBase.toFixed(4)}`,
     c.oos.trades ? `القيمة المتوقعة لكل صفقة: ${c.oos.ev >= 0 ? "+" : ""}${(c.oos.ev * 100).toFixed(1)}% من المبلغ المستثمر` : `القيمة المتوقعة: — (لا صفقات)`,
     `عتبة التداول (من التدريب فقط): ${(c.thr * 100).toFixed(0)}%`,

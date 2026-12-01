@@ -511,7 +511,11 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
   const closedValues = dropFormingCandle(json.values, tfCfg.interval);
   const quality = assessData(p.tdSymbol, closedValues, tfCfg.interval);
   const flatShare = quality.flatShare;
-  const rawCandles = [...closedValues].reverse();
+  const allCandles = [...closedValues].reverse();
+  // 5m fetches 900 bars only so the calibrated evidence model sees two full FX
+  // days; every rule-based engine keeps its 450-bar window (S/R levels, touch
+  // counts and the replay /backtest_tech depend on the window length).
+  const rawCandles = tfCfg.interval === "5min" ? allCandles.slice(-450) : allCandles;
   if (rawCandles.length < 20) throw new Error("بيانات غير كافية من مزود البيانات");
 
   const closes = rawCandles.map((c: any) => parseFloat(c.close));
@@ -547,6 +551,11 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
     candles: rawCandles.map((c: any, i: number) => ({
       time: Math.floor(toUtcMs(String(c.datetime)) / 1000),
       open: opens[i], high: highs[i], low: lows[i], close: closes[i], volume: volumes[i],
+    })),
+    // The full fetched window — for the evidence model (decide()) only.
+    candlesLong: allCandles.map((c: any) => ({
+      time: Math.floor(toUtcMs(String(c.datetime)) / 1000),
+      open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close),
     })),
   };
 
@@ -1025,7 +1034,7 @@ export function computeRecommendation(
   // a calibrated evidence model when one is active for this timeframe.
   let decision: TechDecision | undefined;
   try {
-    const cs: any[] = Array.isArray((d as any).candles) ? (d as any).candles : [];
+    const cs: any[] = Array.isArray((d as any).candlesLong) ? (d as any).candlesLong : Array.isArray((d as any).candles) ? (d as any).candles : [];
     if (cs.length > 80) {
       const gaps = cs.slice(-20).map((c: any, i: number, a: any[]) => (i ? (c.time - a[i - 1].time) * 1000 : Infinity)).filter(isFinite).sort((a: number, b: number) => a - b);
       const barMs = gaps[Math.floor(gaps.length / 2)] || 60_000;

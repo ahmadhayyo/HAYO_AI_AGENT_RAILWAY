@@ -4350,7 +4350,10 @@ ${scanSummary}
         }
 
         // Parse candles (TwelveData returns newest first, reverse to oldest-first)
-        const candles = [...tdData.values].reverse() as Array<{ open: string; high: string; low: string; close: string; datetime: string }>;
+        const candlesAll = [...tdData.values].reverse() as Array<{ open: string; high: string; low: string; close: string; datetime: string }>;
+        // 5m fetches 900 bars only for the evidence model (two full FX days); the
+        // rule-based analysis keeps its 450-bar window, like the bot.
+        const candles = input.timeframe === "5min" ? candlesAll.slice(-450) : candlesAll;
         const dataSource: string = tdData.meta?.source ?? "twelvedata";
         const dataQuality: { flatShare: number; staleMin: number; usable: boolean; note: string } | null = tdData.quality ?? null;
         const lastCandleTime = candles[candles.length - 1]?.datetime ?? "";
@@ -4471,8 +4474,8 @@ ${scanSummary}
           await refreshCalibrations();
           const tfShort: Record<string, string> = { "1min": "1m", "5min": "5m", "15min": "15m", "30min": "30m", "1h": "1h", "4h": "4h", "1day": "1d" };
           const tfMsMap: Record<string, number> = { "1min": 60_000, "5min": 300_000, "15min": 900_000, "30min": 1_800_000, "1h": 3_600_000, "4h": 14_400_000, "1day": 86_400_000 };
-          const evBars = candles.map((c, i) => ({ t: toUtcMs(c.datetime), open: opens[i], high: highs[i], low: lows[i], close: closes[i] }))
-            .filter(b => isFinite(b.t));
+          const evBars = candlesAll.map(c => ({ t: toUtcMs(c.datetime), open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
+            .filter(b => isFinite(b.t) && isFinite(b.close));
           const hardGates: string[] = [];
           if (dataQuality && !dataQuality.usable) hardGates.push(`بيانات السوق غير صالحة (${dataQuality.note})`);
           if (newsRisk.dangerZone) hardGates.push(`خبر عالي التأثير: ${newsRisk.label}`);
