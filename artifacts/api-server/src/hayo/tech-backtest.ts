@@ -1,66 +1,59 @@
 /**
- * TECHNICAL-ANALYSIS REPLAY (/backtest_tech) — measures, on real history, what
- * the unified technical verdict and the new evidence model are worth for a
- * binary trade of H candles, before any of it is trusted live.
+ * TECHNICAL-ANALYSIS REPLAY (/backtest_tech) — FOREX. Measures, on real history,
+ * what the unified technical verdict, each strategy, each filter and the
+ * evidence model are worth as forex trades (stop / target in ATR, after spread,
+ * in R), before any of it is trusted live.
  *
  *  • Data: Dukascopy closed bars (paged backwards), the bot's own feed.
  *  • No lookahead: at bar i the verdict sees exactly the live window
  *    (the last `window` CLOSED bars) through the same code the bot runs
  *    (analyzeWindow → technicalVerdict); the higher timeframe is taken from HTF
  *    bars closed by then; the session filter uses the bar's own time.
- *  • Trade: entry = next bar's open, exit = close H bars later; tie refunded;
- *    one open trade at a time; payout 0.83 (break-even 54.6%).
- *  • Controls: the same trades with random directions (1000 draws → p-value),
+ *  • Trade (fx-sim.ts): entry at the next bar's open with the spread, stop and
+ *    target from the fill, both touched in one bar = stop, timeout = close;
+ *    one open trade at a time per series.
+ *  • Controls: the same entries with random long/short (1000 draws → p-value),
  *    and "always with the SMA200 side".
- *  • Evidence model: logistic regression on evidence.ts features, fitted on the
- *    first 70% of the period and judged ONLY on the last 30% (with an H-bar gap).
- * Not replayed: news, AI, spread/slippage of the broker.
+ *  • Evidence model: long and short logistic models fitted on the first 70% of
+ *    the period (trades closed before the cut) and judged ONLY on the last 30%.
+ * Not replayed: news, AI, slippage beyond the spread, swap.
  */
-import { fetchHistory, type Tally, winRate, margin95, netStakes, BINARY_PAYOUT_BT } from "./recent-backtest";
+import { fetchHistory } from "./recent-backtest";
 import { analyzeWindow } from "./market-analysis";
 import { technicalVerdict, DEFAULT_MIN_AGREEMENT } from "./tech-verdict";
-import { evidenceSeries, htfDirSeries, fitLogit, predictLogit, EVIDENCE_NAMES, type LogitModel } from "./evidence";
+import { evidenceSeries, htfDirSeries, fitLogit, predictLogit, atrSeries, EVIDENCE_NAMES } from "./evidence";
+import { DEFAULT_FX_PROFILE, fxProfile, fxSpread, simFx, rStats, randomDirP, fmtR, type FxProfile, type RStats } from "./fx-sim";
 
-const TF_MS: Record<string, number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000 };
-export const TECH_HTF: Record<string, string> = { "1m": "15m", "5m": "1h", "15m": "4h", "30m": "4h", "1h": "1d" };
+const TF_MS: Record<string, number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000 };
+export const TECH_HTF: Record<string, string> = { "1m": "15m", "5m": "1h", "15m": "4h", "30m": "4h", "1h": "1d", "4h": "1d" };
 const HTF_MS: Record<string, number> = { "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
-export const TECH_DEFAULT_DAYS: Record<string, number> = { "1m": 7, "5m": 30, "15m": 90, "30m": 150, "1h": 300 };
+export const TECH_DEFAULT_DAYS: Record<string, number> = { "1m": 7, "5m": 30, "15m": 90, "30m": 150, "1h": 300, "4h": 900 };
 const MAX_TEST_BARS = 12_000;
 
-const tally = (): Tally => ({ n: 0, win: 0, loss: 0, tie: 0 });
-const add = (t: Tally, r: "win" | "loss" | "tie") => { t.n++; t[r]++; };
+/** R results of one series of trades (chronological). */
+interface RT { rs: number[] }
+const rt = (): RT => ({ rs: [] });
 const yieldNow = () => new Promise<void>(r => setImmediate(r));
 const session = (h: number) => h < 7 ? "آسيا" : h < 12 ? "لندن" : h < 16 ? "تداخل لندن/نيويورك" : h < 21 ? "نيويورك" : "بعد الإغلاق";
 
 export interface TechBacktestResult {
-  pair: string; tf: string; H: number; from: number; to: number; bars: number; minAgreement: number;
-  verdict: { total: Tally; byRegime: Record<string, Tally>; bySession: Record<string, Tally>; byAgree: Record<string, Tally>;
-    randomP: number | null; trendControl: Tally; leanNoGates: Tally };
-  gateBlocked: Record<string, Tally>;
-  strategies: Record<string, { name: string; t: Tally }>;
-  evidence: { trainN: number; testN: number; brier: number; brierBase: number;
-    byThreshold: { thr: number; t: Tally; randomP: number | null }[]; weights: { name: string; w: number }[]; model: LogitModel } | null;
+  pair: string; tf: string; profile: FxProfile; from: number; to: number; bars: number; minAgreement: number; avgSpreadPctR: number;
+  verdict: { total: RT; byRegime: Record<string, RT>; bySession: Record<string, RT>; byAgree: Record<string, RT>;
+    randomP: number | null; trendControl: RT; leanNoGates: RT };
+  gateBlocked: Record<string, RT>;
+  strategies: Record<string, { name: string; t: RT }>;
+  evidence: { trainN: number; testN: number; byEdge: { edge: number; t: RT; randomP: number | null }[];
+    weights: { name: string; w: number }[] } | null;
   stopped?: boolean;
 }
 
-function randomP(outcomes: number[], wins: number): number | null {
-  // outcomes: +1 = price went up over the trade, −1 = down (ties excluded)
-  if (outcomes.length < 20) return null;
-  let ge = 0;
-  for (let k = 0; k < 1000; k++) {
-    let w = 0;
-    for (const o of outcomes) if ((Math.random() < 0.5 ? 1 : -1) === o) w++;
-    if (w >= wins) ge++;
-  }
-  return ge / 1000;
-}
-
 export async function runTechBacktest(opts: {
-  pair: string; symbol: string; tf: string; H: number; days?: number; minAgreement?: number; market24x7?: boolean;
+  pair: string; symbol: string; tf: string; profile?: string; days?: number; minAgreement?: number; market24x7?: boolean;
   window?: number; onProgress?: (msg: string) => void | Promise<void>; shouldStop?: () => boolean;
   /** test hooks */ fetcher?: Parameters<typeof fetchHistory>[4]; now?: number; pauseMs?: number;
 }): Promise<TechBacktestResult> {
-  const { pair, symbol, tf, H } = opts;
+  const { pair, symbol, tf } = opts;
+  const prof = fxProfile(opts.profile) ?? DEFAULT_FX_PROFILE;
   const tfMs = TF_MS[tf];
   if (!tfMs) throw new Error(`فريم غير مدعوم: ${tf}`);
   const W = opts.window ?? (tf === "1m" ? 900 : 450);
@@ -75,156 +68,151 @@ export async function runTechBacktest(opts: {
   const htfTf = TECH_HTF[tf];
   const htfBars = htfTf ? await fetchHistory(symbol, htfTf, bars[0].t - 80 * HTF_MS[htfTf], to, opts.fetcher, opts.pauseMs ?? 250) : [];
   const htf = htfTf && htfBars.length > 60 ? htfDirSeries(bars, tfMs, htfBars, HTF_MS[htfTf]) : new Array(bars.length).fill(0);
+  const atr = atrSeries(bars);
+  const spreadAt = (i: number) => fxSpread(pair, bars[Math.min(i + 1, bars.length - 1)].t) ?? 0;
 
+  // simulated outcomes are cached per bar and side (many series reuse them)
+  const simCache = new Map<number, ReturnType<typeof simFx>>();
+  const sim = (i: number, dir: 1 | -1) => {
+    const k = i * 2 + (dir === 1 ? 0 : 1);
+    if (!simCache.has(k)) simCache.set(k, simFx(bars, i, dir, atr[i], prof, spreadAt(i)));
+    return simCache.get(k)!;
+  };
+  let spSum = 0, spN = 0;
   const res: TechBacktestResult = {
-    pair, tf, H, from: bars[W].t, to, bars: bars.length - W, minAgreement,
-    verdict: { total: tally(), byRegime: {}, bySession: {}, byAgree: {}, randomP: null, trendControl: tally(), leanNoGates: tally() },
+    pair, tf, profile: prof, from: bars[W].t, to, bars: bars.length - W, minAgreement, avgSpreadPctR: 0,
+    verdict: { total: rt(), byRegime: {}, bySession: {}, byAgree: {}, randomP: null, trendControl: rt(), leanNoGates: rt() },
     gateBlocked: {}, strategies: {}, evidence: null,
   };
-  const outcome = (i: number, dir: 1 | -1): "win" | "loss" | "tie" | null => {
-    if (i + H >= bars.length) return null;
-    if (bars[i + H].t - bars[i + 1].t > (H + 5) * tfMs) return null;     // expiry spans a market gap
-    const e = bars[i + 1].open, x = bars[i + H].close;
-    return x === e ? "tie" : (dir === 1 ? x > e : x < e) ? "win" : "loss";
-  };
-  const upDown = (i: number): number => { const e = bars[i + 1].open, x = bars[i + H].close; return x > e ? 1 : x < e ? -1 : 0; };
 
   // ── 1) Verdict replay ────────────────────────────────────────────────
-  const tradeMoves: number[] = [];
-  let busy = -1, busyLean = -1, lastYield = Date.now(), lastMsg = 0;
+  const verdictLS: [number, number][] = [];
+  let busy = -1, busyLean = -1, busyTrend = -1, lastYield = Date.now(), lastMsg = 0;
   const strBusy = new Map<string, number>();
-  for (let i = W - 1; i + H < bars.length; i++) {
+  for (let i = W - 1; i + 1 < bars.length; i++) {
     if (Date.now() - lastYield > 15) { await yieldNow(); lastYield = Date.now(); if (opts.shouldStop?.()) { res.stopped = true; break; } }
     if (Date.now() - lastMsg > 5000) { lastMsg = Date.now(); await opts.onProgress?.(`⏳ إعادة تشغيل التحليل الفني: ${Math.round(100 * (i - W) / (bars.length - W))}%`); }
+    if (!(atr[i] > 0)) continue;
     const win = bars.slice(i - W + 1, i + 1);
     const A = analyzeWindow(win.map(b => ({ open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume, time: b.t })),
       { market24x7: opts.market24x7, atMs: bars[i].t + tfMs });
     const v = technicalVerdict({ strategies: A.strategies, filters: A.filters, adx: A.ADX, htfDir: htf[i] as 1 | -1 | 0, minAgreement });
-    // per-strategy standalone (one open trade per strategy)
-    for (const s of A.strategies) {
+    for (const s of A.strategies) {                             // each strategy alone (one open trade per strategy)
       if (s.signal === "NEUTRAL" || i <= (strBusy.get(s.id) ?? -1)) continue;
-      const r = outcome(i, s.signal === "BUY" ? 1 : -1);
+      const r = sim(i, s.signal === "BUY" ? 1 : -1);
       if (!r) continue;
-      add((res.strategies[s.id] ??= { name: s.name, t: tally() }).t, r);
-      strBusy.set(s.id, i + H);
+      (res.strategies[s.id] ??= { name: s.name, t: rt() }).t.rs.push(r.R);
+      strBusy.set(s.id, r.exit);
     }
+    const tf0 = A.filters.find(f => f.id === "trend_filter");
     if (v.lean === "NEUTRAL") continue;
     const ld: 1 | -1 = v.lean === "BUY" ? 1 : -1;
-    const evidenceOk = v.evidence.length === 0;
-    if (evidenceOk && i > busyLean) {                          // lean that passed the evidence rule, gates ignored
-      const r = outcome(i, ld);
-      if (r) { add(res.verdict.leanNoGates, r); busyLean = i + H; }
-      if (r && v.gates.length) for (const g of v.gates) add(res.gateBlocked[g.split(":")[0].split("(")[0].trim()] ??= tally(), r);
+    if (v.evidence.length === 0 && i > busyLean) {               // lean that passed the evidence rule, gates ignored
+      const r = sim(i, ld);
+      if (r) {
+        res.verdict.leanNoGates.rs.push(r.R); busyLean = r.exit;
+        for (const g of v.gates) (res.gateBlocked[g.split(":")[0].split("(")[0].trim()] ??= rt()).rs.push(r.R);
+      }
     }
     if (v.direction === "HOLD" || i <= busy) continue;
-    const r = outcome(i, ld);
-    if (!r) continue;
-    busy = i + H;
-    add(res.verdict.total, r);
-    add(res.verdict.byRegime[v.regime] ??= tally(), r);
-    add(res.verdict.bySession[session(new Date(bars[i].t + tfMs).getUTCHours())] ??= tally(), r);
-    add(res.verdict.byAgree[v.agreement >= 90 ? "90%+" : v.agreement >= 80 ? "80–89%" : `${minAgreement}–79%`] ??= tally(), r);
-    const tf0 = A.filters.find(f => f.id === "trend_filter");
-    if (tf0) { const r2 = outcome(i, tf0.allowsBuy ? 1 : -1); if (r2) add(res.verdict.trendControl, r2); }
-    const mv = upDown(i);
-    if (mv) tradeMoves.push(mv);
+    const r = sim(i, ld), opp = sim(i, ld === 1 ? -1 : 1);
+    if (!r || !opp) continue;
+    busy = r.exit;
+    res.verdict.total.rs.push(r.R);
+    spSum += spreadAt(i) / (prof.sl * atr[i]); spN++;
+    verdictLS.push(ld === 1 ? [r.R, opp.R] : [opp.R, r.R]);
+    (res.verdict.byRegime[v.regime] ??= rt()).rs.push(r.R);
+    (res.verdict.bySession[session(new Date(bars[i].t + tfMs).getUTCHours())] ??= rt()).rs.push(r.R);
+    (res.verdict.byAgree[v.agreement >= 90 ? "90%+" : v.agreement >= 80 ? "80–89%" : `${minAgreement}–79%`] ??= rt()).rs.push(r.R);
+    if (tf0 && i > busyTrend) { const r2 = sim(i, tf0.allowsBuy ? 1 : -1); if (r2) { res.verdict.trendControl.rs.push(r2.R); busyTrend = r2.exit; } }
   }
-  res.verdict.randomP = randomP(tradeMoves, res.verdict.total.win);
+  res.verdict.randomP = randomDirP(verdictLS, rStats(res.verdict.total.rs).mean);
+  res.avgSpreadPctR = spN ? (spSum / spN) * 100 : 0;
 
-  // ── 2) Evidence model: fit on the first 70%, judge on the last 30% ───
+  // ── 2) Evidence model: long/short models, fit on the first 70%, judged on the last 30% ──
   await opts.onProgress?.("⏳ تدريب نموذج الأدلة واختباره خارج العينة…");
   const { X, warm } = evidenceSeries(bars.map(b => ({ t: b.t, open: b.open, high: b.high, low: b.low, close: b.close })), htf);
-  const idx: number[] = [];
-  for (let i = Math.max(warm, W - 1); i + H < bars.length; i++) {
-    if (X[i].some(v => !isFinite(v))) continue;
-    if (bars[i + H].t - bars[i + 1].t > (H + 5) * tfMs) continue;
-    if (upDown(i) === 0) continue;
-    idx.push(i);
+  const rows: { i: number; L: number; S: number; exit: number }[] = [];
+  for (let i = Math.max(warm, W - 1); i + 1 < bars.length; i++) {
+    if (X[i].some(v => !isFinite(v)) || !(atr[i] > 0)) continue;
+    const L = sim(i, 1), S = sim(i, -1);
+    if (!L || !S) continue;
+    rows.push({ i, L: L.R, S: S.R, exit: Math.max(L.exit, S.exit) });
   }
-  if (idx.length >= 600) {
-    const cut = Math.floor(idx.length * 0.7);
-    const train = idx.slice(0, cut), test = idx.slice(cut).filter(i => i > train[train.length - 1] + H);
-    const model = fitLogit(train.map(i => X[i]), train.map(i => (upDown(i) > 0 ? 1 : 0)), 1.0, 400, 0.2);
-    let brier = 0, base = 0;
-    const pUp = train.filter(i => upDown(i) > 0).length / train.length;
-    const ps = test.map(i => predictLogit(model, X[i]));
-    test.forEach((i, k) => { const y = upDown(i) > 0 ? 1 : 0; brier += (ps[k] - y) ** 2; base += (pUp - y) ** 2; });
-    const byThreshold = [0.53, 0.55, 0.57, 0.6].map(thr => {
-      const t = tally(), mv: number[] = [];
+  if (rows.length >= 600) {
+    const cutI = rows[Math.floor(rows.length * 0.7)].i;
+    const train = rows.filter(r => r.exit < cutI), test = rows.filter(r => r.i >= cutI);
+    const mL = fitLogit(train.map(r => X[r.i]), train.map(r => (r.L > 0 ? 1 : 0)), 1.0, 400, 0.2);
+    const mS = fitLogit(train.map(r => X[r.i]), train.map(r => (r.S > 0 ? 1 : 0)), 1.0, 400, 0.2);
+    const ev = (p: number) => p * (prof.tp / prof.sl) - (1 - p);
+    const sides = test.map(r => { const eL = ev(predictLogit(mL, X[r.i])), eS = ev(predictLogit(mS, X[r.i])); return { e: Math.max(eL, eS), d: eL >= eS ? 1 : -1 }; });
+    const byEdge = [0, 0.05, 0.1, 0.2].map(edge => {
+      const t = rt(), ls: [number, number][] = [];
       let b2 = -1;
-      test.forEach((i, k) => {
-        if (i <= b2) return;
-        const p = ps[k], d: 1 | -1 | 0 = p >= thr ? 1 : p <= 1 - thr ? -1 : 0;
-        if (!d) return;
-        const r = outcome(i, d);
-        if (!r) return;
-        add(t, r); b2 = i + H;
-        const m = upDown(i); if (m) mv.push(m);
+      test.forEach((r, k) => {
+        if (r.i <= b2 || sides[k].e < edge) return;
+        t.rs.push(sides[k].d === 1 ? r.L : r.S); ls.push([r.L, r.S]); b2 = r.exit;
       });
-      return { thr, t, randomP: randomP(mv, t.win) };
+      return { edge, t, randomP: randomDirP(ls, rStats(t.rs).mean) };
     });
     res.evidence = {
-      trainN: train.length, testN: test.length, brier: brier / test.length, brierBase: base / test.length, byThreshold,
-      weights: EVIDENCE_NAMES.map((n, j) => ({ name: n, w: model.w[j] })).sort((a, b) => Math.abs(b.w) - Math.abs(a.w)), model,
+      trainN: train.length, testN: test.length, byEdge,
+      weights: EVIDENCE_NAMES.map((n, j) => ({ name: n, w: mL.w[j] - mS.w[j] })).sort((a, b) => Math.abs(b.w) - Math.abs(a.w)),
     };
   }
   return res;
 }
 
 // ─── Report (Telegram HTML) ───────────────────────────────────────────
-const fmtT = (t: Tally) => {
-  const wr = winRate(t), m = margin95(t), d = t.win + t.loss;
-  if (!d) return "لا صفقات";
-  return `${wr!.toFixed(1)}% ±${m!.toFixed(1)} (n=${d}، صافي ${netStakes(t) >= 0 ? "+" : ""}${netStakes(t).toFixed(1)})`;
+const fmtT = (t: RT) => {
+  const s = rStats(t.rs);
+  if (!s.n) return "لا صفقات";
+  return `${fmtR(s.mean)} ±${(s.mean - s.lo).toFixed(2)} | فوز ${(s.wr * 100).toFixed(0)}% | PF ${isFinite(s.pf) ? s.pf.toFixed(2) : "∞"} | DD ${s.maxDD.toFixed(1)}R | n=${s.n}`;
 };
-const verdictWord = (t: Tally, p: number | null) => {
-  const d = t.win + t.loss;
-  if (d < 30) return "⚪ عيّنة صغيرة — لا حكم";
-  const wr = winRate(t)!, lo = wr - margin95(t)!;
-  const be = 100 / (1 + BINARY_PAYOUT_BT);
-  if (lo > be && (p ?? 1) < 0.05) return "🟢 أفضل من التعادل بثقة إحصائية";
-  if (wr > be && (p ?? 1) < 0.05) return "🟡 أعلى من التعادل لكن الهامش غير كافٍ";
-  if ((p ?? 1) >= 0.05) return "🔴 لا يختلف عن اتجاه عشوائي";
-  return "🔴 تحت نقطة التعادل";
+const verdictWord = (s: RStats, p: number | null) => {
+  if (s.n < 30) return "⚪ عيّنة صغيرة — لا حكم";
+  if (s.lo > 0 && (p ?? 1) < 0.05) return "🟢 عائد موجب بعد السبريد بثقة إحصائية";
+  if (s.mean > 0 && (p ?? 1) < 0.05) return "🟡 عائد موجب لكن الهامش غير كافٍ";
+  if ((p ?? 1) >= 0.05) return "🔴 لا يختلف عن شراء/بيع عشوائي";
+  return "🔴 عائد سالب بعد السبريد";
 };
 
 export function techBacktestReport(r: TechBacktestResult): string {
-  const be = (100 / (1 + BINARY_PAYOUT_BT)).toFixed(1);
   const d = (t: number) => new Date(t).toISOString().slice(0, 10);
+  const vs = rStats(r.verdict.total.rs);
   const L: string[] = [
-    `🧪 <b>اختبار التحليل الفني — ${r.pair} ${r.tf} — مدة ${r.H} شمعة</b>`,
-    `📅 ${d(r.from)} → ${d(r.to)} | ${r.bars} شمعة | التطابق ≥ ${r.minAgreement}% | التعادل ${be}%${r.stopped ? " | ⏹ أوقف مبكراً" : ""}`,
-    `<i>نفس كود البوت الحي، بدون نظر للمستقبل، الدخول عند افتتاح الشمعة التالية. لا يشمل الأخبار ولا AI.</i>`,
+    `🧪 <b>اختبار التحليل الفني (فوركس) — ${r.pair} ${r.tf}</b>`,
+    `📅 ${d(r.from)} → ${d(r.to)} | ${r.bars} شمعة | ${r.profile.label}، مهلة ${r.profile.maxBars} شمعة | التطابق ≥ ${r.minAgreement}%${r.stopped ? " | ⏹ أوقف مبكراً" : ""}`,
+    `<i>نفس كود المنصة، بدون نظر للمستقبل، الدخول عند افتتاح الشمعة التالية شاملاً السبريد (متوسطه ≈ ${r.avgSpreadPctR.toFixed(0)}% من 1R)، لمس الوقف والهدف في نفس الشمعة = خسارة. النتيجة بوحدات R (1R = المخاطرة). لا يشمل الأخبار ولا AI ولا السواب.</i>`,
     ``,
-    `<b>① القرار الفني الحالي (الإشارات التي كان سيرسلها)</b>`,
+    `<b>① القرار الفني الحالي (الصفقات التي كان سيعطيها)</b>`,
     `النتيجة: ${fmtT(r.verdict.total)}`,
-    `مقابل اتجاه عشوائي: p=${r.verdict.randomP?.toFixed(3) ?? "—"} → ${verdictWord(r.verdict.total, r.verdict.randomP)}`,
-    `للمقارنة — دائماً مع SMA200 على نفس الشموع: ${fmtT(r.verdict.trendControl)}`,
+    `مقابل شراء/بيع عشوائي: p=${r.verdict.randomP?.toFixed(3) ?? "—"} → ${verdictWord(vs, r.verdict.randomP)}`,
+    `للمقارنة — دائماً مع SMA200: ${fmtT(r.verdict.trendControl)}`,
     `الميل الفني بدون الفلاتر: ${fmtT(r.verdict.leanNoGates)}`,
   ];
-  const tbl = (title: string, o: Record<string, Tally>) => {
-    const e = Object.entries(o).filter(([, t]) => t.win + t.loss > 0);
+  const tbl = (title: string, o: Record<string, RT>) => {
+    const e = Object.entries(o).filter(([, t]) => t.rs.length > 0);
     if (!e.length) return;
     L.push(``, `<b>${title}</b>`);
-    for (const [k, t] of e.sort((a, b) => (b[1].win + b[1].loss) - (a[1].win + a[1].loss))) L.push(`• ${k}: ${fmtT(t)}`);
+    for (const [k, t] of e.sort((a, b) => b[1].rs.length - a[1].rs.length)) L.push(`• ${k}: ${fmtT(t)}`);
   };
   tbl("حسب حالة السوق", r.verdict.byRegime);
   tbl("حسب الجلسة (UTC)", r.verdict.bySession);
   tbl("حسب نسبة التطابق", r.verdict.byAgree);
   tbl("صفقات منعتها الفلاتر (لو دخلت)", r.gateBlocked);
-  const st = Object.values(r.strategies).filter(s => s.t.win + s.t.loss >= 30)
-    .map(s => ({ ...s, wr: winRate(s.t)! })).sort((a, b) => b.wr - a.wr);
+  const st = Object.values(r.strategies).filter(s => s.t.rs.length >= 30)
+    .map(s => ({ ...s, m: rStats(s.t.rs).mean })).sort((a, b) => b.m - a.m);
   if (st.length) {
     L.push(``, `<b>② كل استراتيجية لوحدها</b>`);
     for (const s of st) L.push(`• ${s.name}: ${fmtT(s.t)}`);
   }
   if (r.evidence) {
     const e = r.evidence;
-    L.push(``, `<b>③ نموذج الأدلة الجديد (تدريب 70% / اختبار 30% خارج العينة)</b>`,
-      `تدريب ${e.trainN} شمعة، اختبار ${e.testN} | Brier ${e.brier.toFixed(4)} مقابل ${e.brierBase.toFixed(4)} للأساس ${e.brier < e.brierBase ? "✅ أفضل" : "❌ ليس أفضل"}`);
-    for (const b of e.byThreshold) L.push(`• عتبة ${(b.thr * 100).toFixed(0)}%: ${fmtT(b.t)} | p=${b.randomP?.toFixed(3) ?? "—"} → ${verdictWord(b.t, b.randomP)}`);
-    L.push(`أقوى العوامل: ${e.weights.slice(0, 5).map(w => `${w.name} ${w.w >= 0 ? "+" : ""}${w.w.toFixed(2)}`).join("، ")}`);
+    L.push(``, `<b>③ نموذج الأدلة (شراء/بيع، تدريب 70% / اختبار 30% خارج العينة)</b>`, `تدريب ${e.trainN} شمعة، اختبار ${e.testN}`);
+    for (const b of e.byEdge) L.push(`• عائد متوقع ≥ ${fmtR(b.edge)}: ${fmtT(b.t)} | p=${b.randomP?.toFixed(3) ?? "—"} → ${verdictWord(rStats(b.t.rs), b.randomP)}`);
+    L.push(`أقوى العوامل (شراء − بيع): ${e.weights.slice(0, 5).map(w => `${w.name} ${w.w >= 0 ? "+" : ""}${w.w.toFixed(2)}`).join("، ")}`);
   } else L.push(``, `③ نموذج الأدلة: بيانات غير كافية للتدريب.`);
-  L.push(``, `<i>±: هامش الخطأ 95%. "🟢" فقط يعني أفضلية مُثبتة؛ غير ذلك لا تعتمد عليه بأموال حقيقية.</i>`);
+  L.push(``, `<i>±: هامش الخطأ 95% لمتوسط R. "🟢" فقط يعني أفضلية مُثبتة؛ زوج وفريم واحد لا يكفيان — المعايرة المجمّعة (/calibrate_tech) هي الحكم.</i>`);
   return L.join("\n");
 }

@@ -4529,7 +4529,8 @@ ${technicalVerdict.reasons.map(r => `  - ${r}`).join("\n")}
 ${decision ? `
 🧪 الأدلة الخمس المستقلة:
 ${decision.families.map(f => `  - ${f.name}: ${f.text}`).join("\n")}
-✅ القرار الفني النهائي للمنصة: ${decision.direction === "BUY" ? "🟢 شراء" : decision.direction === "SELL" ? "🔴 بيع" : "🟡 انتظار"} — ${decision.valueLabel}${decision.blockers.length ? `\n  ⛔ ${decision.blockers.join(" | ")}` : ""}` : ""}
+✅ القرار الفني النهائي للمنصة (فوركس): ${decision.direction === "BUY" ? "🟢 شراء" : decision.direction === "SELL" ? "🔴 بيع" : "🟡 انتظار"} — ${decision.valueLabel}
+  📐 ${decision.levelsLabel}${decision.levels.atr ? ` — ATR ${fmt(decision.levels.atr)}` : ""}${decision.blockers.length ? `\n  ⛔ ${decision.blockers.join(" | ")}` : ""}` : ""}
 
 ملاحظة: الاتجاه الرئيسي ${trendFilter?.allowsBuy ? "📈 صاعد" : "📉 هابط"} — ${trendFilter?.allowsBuy ? "يفضّل الشراء" : "يفضّل البيع"}.`.trim();
 

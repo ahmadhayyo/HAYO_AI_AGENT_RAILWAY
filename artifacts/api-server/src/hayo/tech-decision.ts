@@ -1,14 +1,17 @@
 /**
  * ONE final technical decision for the web page (with / without AI), the quick
- * scan and the Telegram bot (council decision 20261201-1816).
+ * scan and the Telegram bot (council decision 20261201-1816). FOREX: a trade
+ * is a stop / target in ATR from the entry, measured in R after spread.
  *
- *  • If a CALIBRATED evidence model is active for this timeframe (it passed the
- *    out-of-sample gate in tech-calib.ts), the decision comes from it: a real,
- *    measured probability that price is higher after H candles, compared with
- *    the break-even. Hard gates (bad data, news window, extreme volatility)
- *    still turn it into HOLD.
- *  • Otherwise the unified rule-based verdict (tech-verdict.ts) decides, and its
- *    number is labelled for what it is: evidence agreement, NOT a win rate.
+ *  • If a CALIBRATED forex model is active for this timeframe (it passed the
+ *    out-of-sample gate in tech-calib.ts), the decision comes from it: the
+ *    side with the higher expected R, its stop/target profile, and its MEASURED
+ *    out-of-sample mean R. Hard gates (bad data, news window, extreme
+ *    volatility, cost) still turn it into HOLD.
+ *  • Otherwise the unified rule-based verdict (tech-verdict.ts) decides with the
+ *    default 1.5/2.5 ATR levels, and its number is labelled for what it is:
+ *    evidence agreement, NOT a win rate and NOT a measured result.
+ *  • Binary mode (the bot's binary-options analysis) never uses the forex models.
  *
  * The evidence context (trend, stretch, liquidity levels/sweep, exhaustion,
  * session/volatility) is always returned so the page can explain the decision
@@ -16,21 +19,25 @@
  */
 import type { TechVerdict } from "./tech-verdict";
 import { evidenceContext, type EvBar, type EvidenceContext } from "./evidence";
-import { activeCalibrations, calibratedProb, BREAK_EVEN, type TechCalib } from "./tech-calib";
+import { activeCalibrations, calibratedSide } from "./tech-calib";
+import { DEFAULT_FX_PROFILE, fmtR } from "./fx-sim";
 
 export interface FamilyReading { id: "trend" | "location" | "liquidity" | "momentum" | "timing"; name: string; lean: 1 | -1 | 0; text: string }
-export interface CalibratedRead { H: number; pUp: number; dir: "BUY" | "SELL" | "HOLD"; prob: number; thr: number;
-  oos: { trades: number; wr: number; lo95: number; randomP: number; from: number; to: number; ev: number } }
+export interface CalibratedRead { profile: string; sl: number; tp: number; maxBars: number; dir: "BUY" | "SELL" | "HOLD";
+  pL: number; pS: number; ev: number; edge: number;
+  oos: { trades: number; wr: number; meanR: number; loR: number; pf: number; maxDD: number; randomP: number; from: number; to: number } }
+/** Stop / target as ATR multiples from the entry (apply to the live price). */
+export interface FxLevels { slAtr: number; tpAtr: number; rr: number; maxBars: number; atr: number | null; measured: boolean }
 export interface TechDecision {
   direction: "BUY" | "SELL" | "HOLD";
   source: "calibrated" | "agreement";
-  /** calibrated: the model's MEASURED out-of-sample win rate; agreement: weighted evidence agreement % (NOT a win rate) */
+  /** calibrated: the model's MEASURED out-of-sample win rate %; agreement: weighted evidence agreement % (NOT a win rate) */
   value: number;
   valueLabel: string;
-  /** binary expiry in candles the decision is for (calibrated only) */
-  H: number | null;
-  expiryLabel: string;
-  breakEven: number;
+  /** calibrated: measured out-of-sample mean R per trade after spread (null otherwise) */
+  expectancyR: number | null;
+  levels: FxLevels;
+  levelsLabel: string;
   calibrated: CalibratedRead[];
   families: FamilyReading[];
   context: EvidenceContext | null;
@@ -70,57 +77,58 @@ export function familyReadings(ctx: EvidenceContext | null, v: TechVerdict, dec 
 
 export function decide(inp: {
   pair: string;                       // platform code, e.g. "EURUSD" — a model is used only on pairs it was trained on
-  tf: string;                         // "1m" | "5m" | "15m" | "30m" | "1h" | …
+  tf: string;                         // "5m" | "15m" | "30m" | "1h" | "4h" | …
   bars: EvBar[];                      // CLOSED candles, oldest first, t = open time (ms)
   barMs: number;
   htfDir: 1 | -1 | 0;
   verdict: TechVerdict;               // unified rule-based verdict (already computed)
   hardGates: string[];                // facts that forbid any trade now (data, news, extreme volatility, cost)
   decimals?: number;
-  preferH?: number;                   // e.g. the bot's fixed binary expiry
+  binary?: boolean;                   // binary-options analysis: the forex models do not apply
 }): TechDecision {
   const MIN_BARS = 400;               // the window the model was validated on (and complete day levels)
   const htf = new Array(inp.bars.length).fill(inp.htfDir);
   const { x, ctx } = evidenceContext(inp.bars, htf, inp.barMs);
   const families = familyReadings(ctx, inp.verdict, inp.decimals ?? 5);
+  const atr = ctx && ctx.atr > 0 ? ctx.atr : null;
   const calibrated: CalibratedRead[] = [];
-  // A calibrated model is used only where it was validated: its own pairs, a
-  // full window, complete prior-day levels.
+  // A calibrated model is used only where it was validated: forex mode, its own
+  // pairs, a full window, complete prior-day levels.
+  const activeHere = inp.binary ? [] : activeCalibrations(inp.tf).filter(c => c.oos.pairs.includes(inp.pair));
   const eligible = !!x && inp.bars.length >= MIN_BARS && ctx?.pdh !== null;
-  const activeHere = activeCalibrations(inp.tf).filter(c => c.oos.pairs.includes(inp.pair));
-  if (eligible) for (const c of activeCalibrations(inp.tf)) {
-    if (!c.oos.pairs.includes(inp.pair)) continue;
-    const pUp = calibratedProb(c, x!);
-    const dir = pUp >= c.thr ? "BUY" : pUp <= 1 - c.thr ? "SELL" : "HOLD";
-    calibrated.push({ H: c.H, pUp, dir, prob: dir === "SELL" ? 1 - pUp : pUp, thr: c.thr,
-      oos: { trades: c.oos.trades, wr: c.oos.wr, lo95: c.oos.lo95, randomP: c.oos.randomP, from: c.oos.from, to: c.oos.to, ev: c.oos.ev ?? 0 } });
+  if (eligible) for (const c of activeHere) {
+    const s = calibratedSide(c, x!);
+    calibrated.push({ profile: c.profile, sl: c.sl, tp: c.tp, maxBars: c.maxBars, dir: s.dir, pL: s.pL, pS: s.pS, ev: s.ev, edge: c.edge,
+      oos: { trades: c.oos.trades, wr: c.oos.wr, meanR: c.oos.meanR, loR: c.oos.loRc, pf: c.oos.pf, maxDD: c.oos.maxDD, randomP: c.oos.randomP, from: c.oos.from, to: c.oos.to } });
   }
   const blockers = [...inp.hardGates];
+  const tfTxt = (n: number) => `${n} شمعة`;
   if (calibrated.length) {
-    // One deterministic expiry everywhere (page, bot, auto-signals): the model
-    // with the strongest out-of-sample evidence — a property of the model, not
-    // of this bar, and not of who asks.
-    const pick = calibrated.slice().sort((a, b) => b.oos.lo95 - a.oos.lo95)[0];
+    // One deterministic profile everywhere (page, bot, auto-signals): the model
+    // with the strongest out-of-sample evidence — a property of the model, not of this bar.
+    const pick = calibrated.slice().sort((a, b) => b.oos.loR - a.oos.loR)[0];
     const direction = blockers.length ? "HOLD" : pick.dir;
     const value = Math.round(pick.oos.wr * 100);
-    const est = Math.round(Math.max(pick.pUp, 1 - pick.pUp) * 100);   // the model's estimate for its stronger side
     const d = (t: number) => new Date(t).toISOString().slice(0, 10);
+    const levels: FxLevels = { slAtr: pick.sl, tpAtr: pick.tp, rr: pick.tp / pick.sl, maxBars: pick.maxBars, atr, measured: true };
     return {
-      direction, source: "calibrated", value, H: pick.H, breakEven: BREAK_EVEN, calibrated, families, context: ctx, blockers,
-      expiryLabel: `${pick.H} ${pick.H === 1 ? "شمعة" : "شموع"} (من النموذج المُعايَر${inp.preferH !== undefined && inp.preferH !== pick.H ? `؛ مدتك ${inp.preferH} غير مُعايَرة` : ""})`,
-      valueLabel: `نجاح مُقاس للنموذج ${value}% (الحد الأدنى 95%: ${(pick.oos.lo95 * 100).toFixed(1)}%) على ${pick.oos.trades} صفقة خارج العينة ${d(pick.oos.from)}→${d(pick.oos.to)} | التعادل ${(BREAK_EVEN * 100).toFixed(1)}% | القيمة المتوقعة ${pick.oos.ev >= 0 ? "+" : ""}${(pick.oos.ev * 100).toFixed(1)}% لكل صفقة | تقدير النموذج لهذه الشمعة ${est}%`,
+      direction, source: "calibrated", value, expectancyR: pick.oos.meanR, levels, calibrated, families, context: ctx, blockers,
+      levelsLabel: `وقف ${pick.sl} ATR / هدف ${pick.tp} ATR (عائد:مخاطرة 1:${levels.rr.toFixed(2)}) — مهلة ${tfTxt(pick.maxBars)} — من النموذج المُعايَر`,
+      valueLabel: `مُقاس خارج العينة بعد السبريد: متوسط ${fmtR(pick.oos.meanR)} لكل صفقة (الحد الأدنى ${fmtR(pick.oos.loR)}) | فوز ${value}% | معامل ربح ${isFinite(pick.oos.pf) ? pick.oos.pf.toFixed(2) : "∞"} | أقصى تراجع ${pick.oos.maxDD.toFixed(1)}R | ${pick.oos.trades} صفقة ${d(pick.oos.from)}→${d(pick.oos.to)} | العائد المتوقع لهذه الشمعة ${fmtR(pick.ev)}`,
       summary: direction === "HOLD"
-        ? (blockers[0] ?? `تقدير النموذج لهذه الشمعة ${Math.round(Math.max(pick.pUp, 1 - pick.pUp) * 100)}% أقل من عتبة الدخول ${(pick.thr * 100).toFixed(0)}% — لا دخول`)
-        : `${direction === "BUY" ? "شراء" : "بيع"} لمدة ${pick.H} ${pick.H === 1 ? "شمعة" : "شموع"} — نموذج مُعايَر ومُختبر على بيانات حقيقية`,
+        ? (blockers[0] ?? `العائد المتوقع لهذه الشمعة ${fmtR(pick.ev)} أقل من عتبة الدخول ${fmtR(pick.edge)} — لا دخول`)
+        : `${direction === "BUY" ? "شراء" : "بيع"} بوقف ${pick.sl} ATR وهدف ${pick.tp} ATR — نموذج مُعايَر ومُختبر على بيانات حقيقية`,
     };
   }
   const v = inp.verdict;
   const direction = blockers.length ? "HOLD" : v.direction;
+  const P = DEFAULT_FX_PROFILE;
   return {
-    direction, source: "agreement", value: v.agreement, H: null, breakEven: BREAK_EVEN, calibrated, families, context: ctx,
+    direction, source: "agreement", value: v.agreement, expectancyR: null, calibrated, families, context: ctx,
+    levels: { slAtr: P.sl, tpAtr: P.tp, rr: P.tp / P.sl, maxBars: P.maxBars, atr, measured: false },
     blockers: [...blockers, ...v.blockers],
-    expiryLabel: activeHere.length ? "النموذج المُعايَر مُفعَّل لكن نافذة البيانات الحالية غير كافية له — قرار القواعد" : "غير مُعايَرة — لا توجد مدة مُختبرة لهذا الفريم بعد",
-    valueLabel: `توافق الأدلة ${v.agreement}% — ليست نسبة فوز (${activeHere.length ? "النموذج المُعايَر مُفعَّل لكن نافذة البيانات الحالية لا تكفيه" : "النموذج لم يُعايَر بعد على بيانات حقيقية لهذا الفريم"})`,
+    levelsLabel: `وقف ${P.sl} ATR / هدف ${P.tp} ATR (افتراضي، غير مُعايَر)`,
+    valueLabel: `توافق الأدلة ${v.agreement}% — ليست نسبة فوز ولا نتيجة مُقاسة (${activeHere.length ? "النموذج المُعايَر مُفعَّل لكن نافذة البيانات الحالية لا تكفيه" : inp.binary ? "نماذج الفوركس المُعايَرة لا تنطبق على الخيارات الثنائية" : "النموذج لم يُعايَر بعد على بيانات حقيقية لهذا الفريم"})`,
     summary: direction === "HOLD" ? (v.blockers[0] ?? blockers[0] ?? "لا توافق كافٍ") : `${direction === "BUY" ? "شراء" : "بيع"} — قواعد فنية غير مُعايَرة`,
   };
 }

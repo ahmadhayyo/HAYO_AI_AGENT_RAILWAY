@@ -116,10 +116,12 @@ interface TradingData {
     source: "calibrated" | "agreement";
     value: number;
     valueLabel: string;
-    H: number | null;
-    expiryLabel?: string;
-    breakEven: number;
-    calibrated: { H: number; pUp: number; dir: "BUY" | "SELL" | "HOLD"; prob: number; thr: number; oos: { trades: number; wr: number; lo95: number; randomP: number; from: number; to: number } }[];
+    /** calibrated: measured out-of-sample mean R per trade after spread */
+    expectancyR: number | null;
+    /** forex stop / target in ATR multiples from the entry */
+    levels: { slAtr: number; tpAtr: number; rr: number; maxBars: number; atr: number | null; measured: boolean };
+    levelsLabel: string;
+    calibrated: { profile: string; dir: "BUY" | "SELL" | "HOLD"; ev: number; oos: { trades: number; wr: number; meanR: number; loR: number } }[];
     families: { id: string; name: string; lean: 1 | -1 | 0; text: string }[];
     blockers: string[];
     summary: string;
@@ -1007,6 +1009,15 @@ function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalV
   return { available, buys, sells, holds, decision, note, avgConf };
 }
 
+const fmtR = (v: number) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}R`;
+const priceDecimals = (pair: string) => pair === "BTCUSD" ? 1 : pair === "XAUUSD" ? 2 : pair === "XAGUSD" ? 3 : pair.includes("JPY") ? 3 : pair === "US30" || pair === "USOIL" ? 2 : 5;
+/** Forex stop / target prices of the decision at the current price (null on HOLD or without ATR). */
+function fxLevels(dec: TradingData["decision"], price: number): { sl: number; tp: number } | null {
+  if (!dec || dec.direction === "HOLD" || !dec.levels?.atr || !(price > 0)) return null;
+  const k = dec.direction === "BUY" ? 1 : -1, a = dec.levels.atr;
+  return { sl: price - k * dec.levels.slAtr * a, tp: price + k * dec.levels.tpAtr * a };
+}
+
 // ─── Consensus Banner ─────────────────────────────────────────────────
 function ConsensusBanner({ results, news, verdict, decision }: { results: AnalysisResult[]; news: EconomicNewsItem[]; verdict?: TradingData["technicalVerdict"]; decision?: TradingData["decision"] }) {
   const { available, buys, sells, holds, decision: dominant, note, avgConf } = aiFinalDecision(results, verdict, decision);
@@ -1214,8 +1225,10 @@ function LivePriceSync({ data }: { data: TradingData }) {
 // USD-quoted instruments (EURUSD, XAUUSD, BTCUSD, indices…); for USD-base
 // (USDJPY/USDCHF/USDCAD) it converts the quote at entry; crosses are labelled
 // approximate. Pure client-side, no network.
-function RiskCalculator({ pair, currentPrice, timeframe, direction, confidence, onLog, logging }: {
+function RiskCalculator({ pair, currentPrice, timeframe, direction, confidence, onLog, logging, suggested }: {
   pair: string; currentPrice: number; timeframe: string;
+  /** the decision's stop / target (prefilled; editable) */
+  suggested?: { sl: number; tp: number } | null;
   direction?: "BUY" | "SELL" | "HOLD";
   confidence?: number;
   onLog?: (p: { entry: number; stopLoss: number; takeProfit?: number }) => void;
@@ -1229,6 +1242,9 @@ function RiskCalculator({ pair, currentPrice, timeframe, direction, confidence, 
   const [sl, setSl] = useState("");
   const [tp, setTp] = useState("");
   useEffect(() => { setEntry(currentPrice.toFixed(dec)); }, [currentPrice, dec]);
+  useEffect(() => {
+    if (suggested && isFinite(suggested.sl) && isFinite(suggested.tp)) { setSl(suggested.sl.toFixed(dec)); setTp(suggested.tp.toFixed(dec)); }
+  }, [suggested?.sl, suggested?.tp, dec]);
 
   const bal = parseFloat(balance) || 0;
   const rp = parseFloat(riskPct) || 0;
@@ -1813,7 +1829,7 @@ export default function TradingAnalysis() {
                       </span>
                       <span className="text-sm font-bold text-white/80 tabular-nums">
                         {(tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "HOLD" ? ""
-                          : tradingData.decision?.source === "calibrated" ? `نجاح مُقاس ${tradingData.decision.value}%`
+                          : tradingData.decision?.source === "calibrated" ? `مُقاس ${fmtR(tradingData.decision.expectancyR ?? 0)} لكل صفقة`
                           : `توافق ${tradingData.technicalVerdict.agreement ?? tradingData.technicalVerdict.confidence}% (ليست نسبة فوز)`}
                       </span>
                     </div>
@@ -1821,7 +1837,20 @@ export default function TradingAnalysis() {
                   {tradingData.decision && (
                     <div className="mb-2 space-y-1">
                       <div className="text-sm font-semibold text-white/90">{tradingData.decision.summary}</div>
-                      <div className="text-xs text-white/70">⌛ المدة: {tradingData.decision.expiryLabel ?? (tradingData.decision.H ? `${tradingData.decision.H} شمعة` : "غير مُعايَرة")}</div>
+                      {(() => {
+                        const lv = fxLevels(tradingData.decision, tradingData.currentPrice);
+                        const d = priceDecimals(selectedPair);
+                        return (
+                          <div className="text-xs text-white/70 space-y-0.5">
+                            {lv && (
+                              <div className="font-mono tabular-nums">
+                                🎯 دخول {tradingData.currentPrice.toFixed(d)} | <span className="text-red-300">🛑 وقف {lv.sl.toFixed(d)}</span> | <span className="text-emerald-300">✅ هدف {lv.tp.toFixed(d)}</span>
+                              </div>
+                            )}
+                            <div>📐 {tradingData.decision.levelsLabel}</div>
+                          </div>
+                        );
+                      })()}
                       <div className={`rounded-lg px-3 py-2 text-xs ${tradingData.decision.source === "calibrated" ? "bg-emerald-500/10 text-emerald-200" : "bg-white/5 text-white/70"}`}>
                         {tradingData.decision.source === "calibrated" ? "🎯 " : "ℹ️ "}{tradingData.decision.valueLabel}
                       </div>
@@ -1865,6 +1894,7 @@ export default function TradingAnalysis() {
                   timeframe={selectedTf}
                   direction={(tradingData.decision?.direction ?? tradingData.technicalVerdict?.direction)}
                   confidence={tradingData.decision?.value ?? tradingData.technicalVerdict?.confidence}
+                  suggested={fxLevels(tradingData.decision, tradingData.currentPrice)}
                   logging={journalLogMut.isPending}
                   onLog={(p) => journalLogMut.mutate({
                     pair: selectedPair,
