@@ -10,6 +10,7 @@ import { callProvider, callProviderVision, isProviderAvailable, PROVIDER_CONFIGS
 import { renderChartSnapshot } from "../hayo/services/chart-snapshot";
 import { getTwelveDataKey, markKeyExhausted, isRateLimitError, rotateToNextKey, checkAndMarkIfDailyExhausted, getKeyStats } from "../lib/twelvedata-keys";
 import { fetchOhlcFallback, dropFormingCandle, assessData, fetchRealtimePrice } from "../hayo/market-data";
+import { startLiveFeed, liveTick, liveBar, liveFeedActive, liveFeedStatus } from "../hayo/live-feed";
 import { weightedVerdict, WEIGHT_MODELS, type WeightedVerdict } from "../hayo/weights-model";
 import { lastBarBoxOrTrap, lastBarTrap } from "../hayo/liquidity-trap";
 import { lastBarTmaSrSignal, type TmaSrBar } from "../hayo/tma-sr-strategy";
@@ -374,6 +375,10 @@ type Flt = FilterResult;
 // ─── Market Data — TwelveData API ─────────────────────────────────────
 interface CacheEntry { data: any; ts: number }
 const marketCache = new Map<string, CacheEntry>();
+// A failed fetch is not retried for a short while: the dot scan runs every few
+// seconds, and re-asking a feed that just refused only makes it throttle harder.
+const marketFailUntil = new Map<string, { until: number; msg: string }>();
+const MARKET_FAIL_BACKOFF_MS = 15_000;
 const CACHE_TTL_MS = 3 * 60 * 1000; // 3-minute cache (capped at half a bar, see fetchMarketCandles)
 const INTERVAL_MIN: Record<string, number> = { "1min": 1, "5min": 5, "15min": 15, "30min": 30, "1h": 60, "4h": 240, "1day": 1440, "1week": 10080 };
 
@@ -391,9 +396,12 @@ const INTERVAL_MIN: Record<string, number> = { "1min": 1, "5min": 5, "15min": 15
  * disagrees with the candles by > 3 ATR (feeds out of sync) is ignored.
  */
 const liveCache = new Map<string, { price: number; source: string; at: number }>();
+const LIVE_TTL_MS = 9_000;   // polling fallback (no stream): one quote per pair per dot scan — the feed throttles faster polling
 async function withLivePrice<T extends { price: number; ATR: number }>(symbol: string, d: T): Promise<T & { livePrice: number | null; liveSource: string | null; liveAt: number }> {
   let q = liveCache.get(symbol);
-  if (!q || Date.now() - q.at > 5000) {
+  const streamed = liveTick(symbol);                 // live stream tick — always the freshest
+  if (streamed) q = { price: streamed.price, source: streamed.source, at: streamed.at };
+  else if (!q || Date.now() - q.at > LIVE_TTL_MS) {
     try {
       const rt = await fetchRealtimePrice(symbol, { skipTwelveData: true });
       if (rt) { q = { price: rt.price, source: rt.source, at: Date.now() }; liveCache.set(symbol, q); }
@@ -445,10 +453,13 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
   // opened lacks the candle that just closed (the post-close scan needs it).
   const barMs = (INTERVAL_MIN[tfCfg.interval] ?? 3) * 60_000;
   const sameBar = cached && Math.floor(cached.ts / barMs) === Math.floor(Date.now() / barMs);
-  if (cached && sameBar && Date.now() - cached.ts < ttl) {
-    console.log(`[Bot] Cache hit: ${cacheKey} (${Math.round((Date.now()-cached.ts)/1000)}s old)`);
-    return cached.data;
-  }
+  // Candles are closed-only: once the cache holds the candle that closed right
+  // before the current one, nothing in it can change until the next close.
+  const lastClosed = cached ? Number(cached.data?.candles?.[cached.data.candles.length - 1]?.time) * 1000 : NaN;
+  const complete = cached && lastClosed + barMs === Math.floor(Date.now() / barMs) * barMs;
+  if (cached && sameBar && (complete || Date.now() - cached.ts < ttl)) return cached.data;
+  const failed = marketFailUntil.get(cacheKey);
+  if (failed && Date.now() < failed.until) throw new Error(failed.msg);
 
   let json: any = null;
   let source = "";
@@ -484,8 +495,11 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
   }
 
   if (!json || json.status === "error" || !json.values || !Array.isArray(json.values)) {
-    throw new Error((json && json.message) || "لا توجد بيانات سوق (TwelveData/OANDA/Yahoo)");
+    const msg = (json && json.message) || "لا توجد بيانات سوق (TwelveData/OANDA/Yahoo)";
+    marketFailUntil.set(cacheKey, { until: Date.now() + MARKET_FAIL_BACKOFF_MS, msg });
+    throw new Error(msg);
   }
+  marketFailUntil.delete(cacheKey);
 
   // Closed candles only — same rule as the web engine, so both agree.
   const closedValues = dropFormingCandle(json.values, tfCfg.interval);
@@ -1533,7 +1547,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
   if (manual) autoManualRunning = true; else scanRunning[phase] = true;
   try {
     const { pairs, timeframes, minConsensus, minAIConfidence, useAI } = autoConfig;
-    console.log(`[AutoScan] Scanning ${pairs.length} pairs × ${timeframes.length} TFs (${useAI ? "AI" : "technical"})`);
+    if (phase !== "pre") console.log(`[AutoScan] Scanning ${pairs.length} pairs × ${timeframes.length} TFs (${useAI ? "AI" : "technical"})`);
     // Binary mode scans pairs in parallel (6 at a time) so every pair and
     // timeframe fits inside one 1-minute pass; forex keeps the paced sequence.
     const scanPair = async (pair: string) => {
@@ -1579,7 +1593,10 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
                 open: c.open, high: c.high, low: c.low, close: c.close, time: Number(c.time) * 1000,
               }));
               const prevClose = Number(bars[bars.length - 1].close);
-              const chartBars = [...asRsiBars(fusionData), {
+              // The forming candle exactly as the chart draws it when the live stream saw
+              // it from its first tick; otherwise approximated from the last close.
+              const tickBar = liveBar(PAIRS[pair].tdSymbol, formingMs, tfMs);
+              const chartBars = [...asRsiBars(fusionData), tickBar ? { ...tickBar, close: livePx, time: formingMs } : {
                 open: prevClose, high: Math.max(prevClose, livePx), low: Math.min(prevClose, livePx), close: livePx, time: formingMs,
               }];
               const htfKey = FUSION_HTF[tf];
@@ -1833,10 +1850,19 @@ function restartAutoScanner(bot: TelegramBot, ownerChatId: number, lastSignalTim
     };
     const closedEngines = autoConfig.binaryUseTech || autoConfig.binaryUseTrap || autoConfig.binaryUseBox || autoConfig.binaryUseTmaSr || autoConfig.binaryUseWeights;
     if (autoConfig.binaryUseFusion && autoConfig.fusionAlertDot) {
-      // Dot mode: re-read the forming candle every 15 s and alert the moment
+      // Dot mode: re-read the forming candle every 2 s (stream) / 10 s and alert the moment
       // the signal appears (once per candle), like the indicator's alert dot.
-      autoScanTimers.push(setTimeout(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, "pre"), 2_000));
-      autoScanTimers.push(setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, "pre"), 5_000));
+      // With the live stream the scan needs no network (closed candles are cached
+      // for the whole bar, the price is in memory): every 2 s. Without it, every
+      // 10 s so the polled feed is not throttled.
+      let lastPre = 0;
+      const dotScan = () => {
+        if (!liveFeedActive() && Date.now() - lastPre < 9_500) return;
+        lastPre = Date.now();
+        runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, "pre");
+      };
+      autoScanTimers.push(setTimeout(dotScan, 2_000));
+      autoScanTimers.push(setInterval(dotScan, 2_000));
     } else if (autoConfig.binaryUseFusion) aligned(-8_000, "pre");
     if (closedEngines || !autoConfig.binaryUseFusion) aligned(3_000, "post");
     return;
@@ -2490,7 +2516,19 @@ function restartConvergenceScanner(bot: TelegramBot, ownerChatId: number) {
  * - webhookUrl undefined → polling mode (dev / FORCE_BOT=true)
  * Returns the bot instance so callers can attach Express webhook route.
  */
+/** One line on the live price source, for the settings panel. */
+function liveFeedLine(): string {
+  const st = liveFeedStatus();
+  const fx = st.oanda === "streaming" ? "✅ OANDA بث مباشر (عملات، ذهب، فضة، US30، نفط)"
+    : st.oanda === "not-configured" ? "⚠️ OANDA غير مفعّل — السعر من مصادر مجانية متأخرة (أضف OANDA_API_TOKEN و OANDA_ACCOUNT_ID في Railway)"
+    : st.oanda === "unauthorized" ? "❌ OANDA رفض التوكن — تحقق من OANDA_API_TOKEN / OANDA_ACCOUNT_ID"
+    : `⏳ OANDA: ${st.oanda}`;
+  const cr = st.binance === "streaming" ? "✅ Binance مباشر (BTC، ETH)" : `⏳ Binance: ${st.binance}`;
+  return `${fx}\n${cr}`;
+}
+
 export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, botRole: "trading" | "bridge" = "bridge"): TelegramBot | undefined {
+  startLiveFeed();
   const token = tokenOverride || BOT_TOKEN;
   if (!token)    { console.log("[TelegramBot] Bot token not set — disabled"); return; }
   if (!OWNER_ID) { console.log("[TelegramBot] TELEGRAM_OWNER_CHAT_ID not set — disabled"); return; }
@@ -2694,7 +2732,9 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       `<b>===== الدعم والمقاومة =====</b>`,
       `${sr} | بحث ${f.srLookback} | قوة ${f.srPivot} | قرب ${f.srZone} ATR | كسر ${f.srBreak} ATR`,
       `<b>===== وقت الإرسال =====</b>`,
-      autoConfig.fusionAlertDot ? `⚡ لحظة ظهور النقطة (فحص كل 5 ثوانٍ)` : `⏳ قبل إغلاق الشمعة بـ 8 ثوانٍ`,
+      autoConfig.fusionAlertDot ? `⚡ لحظة ظهور النقطة (فحص كل ${liveFeedActive() ? "ثانيتين" : "10 ثوانٍ"})` : `⏳ قبل إغلاق الشمعة بـ 8 ثوانٍ`,
+      `<b>===== مصدر السعر =====</b>`,
+      liveFeedLine(),
       ``,
       `<i>اضغط على أي إعداد لتعديله — يُحفظ ويُطبَّق فوراً على الإشارات التلقائية.</i>`,
     ].join("\n");
