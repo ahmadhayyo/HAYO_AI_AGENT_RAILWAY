@@ -396,7 +396,10 @@ const INTERVAL_MIN: Record<string, number> = { "1min": 1, "5min": 5, "15min": 15
  * disagrees with the candles by > 3 ATR (feeds out of sync) is ignored.
  */
 const liveCache = new Map<string, { price: number; source: string; at: number }>();
-const LIVE_TTL_MS = 9_000;   // polling fallback (no stream): one quote per pair per dot scan — the feed throttles faster polling
+// Polling fallback (no stream): the polled "live" price is only the close of the
+// newest 1-minute candle, so asking more often adds load, not accuracy — the
+// free feed starts refusing requests at ~1 quote/pair/10 s.
+const LIVE_TTL_MS = 30_000;
 async function withLivePrice<T extends { price: number; ATR: number }>(symbol: string, d: T): Promise<T & { livePrice: number | null; liveSource: string | null; liveAt: number }> {
   let q = liveCache.get(symbol);
   const streamed = liveTick(symbol);                 // live stream tick — always the freshest
@@ -456,7 +459,7 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
   // Candles are closed-only: once the cache holds the candle that closed right
   // before the current one, nothing in it can change until the next close.
   const lastClosed = cached ? Number(cached.data?.candles?.[cached.data.candles.length - 1]?.time) * 1000 : NaN;
-  const complete = cached && lastClosed + barMs === Math.floor(Date.now() / barMs) * barMs;
+  const complete = cached && !cached.data?.poorData && lastClosed + barMs === Math.floor(Date.now() / barMs) * barMs;
   if (cached && sameBar && (complete || Date.now() - cached.ts < ttl)) return cached.data;
   const failed = marketFailUntil.get(cacheKey);
   if (failed && Date.now() < failed.until) throw new Error(failed.msg);
@@ -2520,9 +2523,9 @@ function restartConvergenceScanner(bot: TelegramBot, ownerChatId: number) {
 function liveFeedLine(): string {
   const st = liveFeedStatus();
   const fx = st.oanda === "streaming" ? "✅ OANDA بث مباشر (عملات، ذهب، فضة، US30، نفط)"
-    : st.oanda === "not-configured" ? "⚠️ OANDA غير مفعّل — السعر من مصادر مجانية متأخرة (أضف OANDA_API_TOKEN و OANDA_ACCOUNT_ID في Railway)"
+    : st.deriv === "streaming" ? "✅ Deriv بث مباشر مجاني (العملات، الذهب، الفضة)"
     : st.oanda === "unauthorized" ? "❌ OANDA رفض التوكن — تحقق من OANDA_API_TOKEN / OANDA_ACCOUNT_ID"
-    : `⏳ OANDA: ${st.oanda}`;
+    : `⚠️ لا بث مباشر الآن (Deriv: ${st.deriv}) — السعر من مصادر مجانية متأخرة`;
   const cr = st.binance === "streaming" ? "✅ Binance مباشر (BTC، ETH)" : `⏳ Binance: ${st.binance}`;
   return `${fx}\n${cr}`;
 }

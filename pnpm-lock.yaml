@@ -272,6 +272,9 @@ importers:
       superjson:
         specifier: ^2.2.2
         version: 2.2.6
+      ws:
+        specifier: ^8.20.1
+        version: 8.20.1
       xlsx:
         specifier: ^0.18.5
         version: 0.18.5
