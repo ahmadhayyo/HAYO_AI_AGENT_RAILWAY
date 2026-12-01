@@ -89,6 +89,7 @@ interface AutoConfig {
   binaryUseTrap: boolean;      // liquidity-trap reversal (optional since HAYO FUSION became the main engine)
   binaryUseTech: boolean;      // technical analysis (unified verdict) when its agreement ≥ minConsensus
   fusion: FusionSettings;      // HAYO ULTIMATE FUSION inputs (same as the indicator's control panel)
+  fusionAlertDot: boolean;     // true: alert the moment the signal appears (like the indicator's dot); false: 8 s before the close
 }
 
 const defaultAutoConfig: AutoConfig = {
@@ -108,6 +109,7 @@ const defaultAutoConfig: AutoConfig = {
   binaryUseTrap: false,
   binaryUseTech: false,
   fusion: normalizeFusion(DEFAULT_FUSION),
+  fusionAlertDot: true,
 };
 /**
  * Liquidity-trap session gate (UTC hours), 1m/5m only. Replay of 14 FX/metal
@@ -129,6 +131,10 @@ const binaryBusyUntil = new Map<string, number>();
 // Fusion breaker-box/trap signals are deduplicated per strategy and closed bar;
 // each strategy has its own expiry lock so one engine never masks another.
 const fusionSignalSeenAt = new Map<string, number>();
+// Dots the indicator latched while their candle was forming (pair:tf → bar time → dir).
+// Like its StoreSignal: once shown a dot never disappears and it keeps counting
+// for the sequence/cooldown even if the closed candle no longer meets the rule.
+const fusionLatched = new Map<string, Map<number, 1 | -1>>();
 // A weights signal claims its pair+model until the trade expires, so two scans
 // running at once (manual + automatic, or convergence + auto) never send it twice.
 const weightedClaims = new Map<string, number>();
@@ -1517,6 +1523,7 @@ interface ScanSummary { checked: number; sent: number; busy?: boolean; lines: st
  * "all" = both (manual scan, forex mode).
  */
 type ScanPhase = "all" | "pre" | "post";
+let lastFusionReportCheck = 0;
 const scanRunning: Record<ScanPhase, boolean> = { all: false, pre: false, post: false };
 
 async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTimeLocal: Map<string, number>, manual = false, phase: ScanPhase = "all"): Promise<ScanSummary> {
@@ -1567,7 +1574,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             const fusion = autoConfig.fusion;
             if (phase !== "post" && autoConfig.binaryUseFusion && !live.poorData && bars.length >= fusionWarmup(fusion) + 2 && livePx > 0
                 && Date.now() - Number(live.liveAt) < 15_000
-                && lastClosedMs + tfMs === formingMs && closesInMs <= 20_000) {
+                && lastClosedMs + tfMs === formingMs && (autoConfig.fusionAlertDot || closesInMs <= 20_000)) {
               const asRsiBars = (d: any): FusionBar[] => (d?.candles || []).map((c: any) => ({
                 open: c.open, high: c.high, low: c.low, close: c.close, time: Number(c.time) * 1000,
               }));
@@ -1577,10 +1584,16 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
               }];
               const htfKey = FUSION_HTF[tf];
               const htfData: any = htfKey && TIMEFRAMES[htfKey] ? await fetchMarket(pair, TIMEFRAMES[htfKey]).catch(() => null) : null;
-              const ev = lastBarFusionSignal(chartBars, htfData && !htfData.poorData ? asRsiBars(htfData) : null, fusion);
               const stratKey = `${key}:fusion`;
+              const latched = fusionLatched.get(stratKey) ?? new Map<number, 1 | -1>();
+              const ev = latched.has(formingMs) ? null
+                : lastBarFusionSignal(chartBars, htfData && !htfData.poorData ? asRsiBars(htfData) : null, fusion, latched);
               if (ev && fusionSignalSeenAt.get(stratKey) !== formingMs) {
                 fusionSignalSeenAt.set(stratKey, formingMs);
+                latched.set(formingMs, ev.dir === "BUY" ? 1 : -1);
+                const oldest = Number(chartBars[0]?.time) || 0;
+                for (const t of latched.keys()) if (t < oldest) latched.delete(t);
+                fusionLatched.set(stratKey, latched);
                 const rec: any = { dir: ev.dir, entry: livePx, sl: livePx, tp: livePx, conf: ev.votes * 20, expiry: 1 };
                 await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-fusion", undefined,
                   `FUSION;votes:${ev.votes};rsi:${ev.engines.join("+")}`);
@@ -1591,6 +1604,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
                   `💱 ${PAIRS[pair].label} | ⏱ ${TIMEFRAMES[tf].label}`,
                   isBuy ? `🟢 <b>شراء (CALL)</b>` : `🔴 <b>بيع (PUT)</b>`,
                   `⏭ <b>NEXT CANDLE</b> — ادخل مع بداية الشمعة التالية`,
+                  `⏰ وقت الدخول: <b>${localAndUtc(formingMs + tfMs).slice(0, 5)}</b> (بعد ${closesInMs > 90_000 ? `${Math.round(closesInMs / 60_000)} د` : `${Math.max(1, Math.round(closesInMs / 1000))} ث`})`,
                   `⌛ المدة: شمعة واحدة (${tfMin} د)`,
                 ].join("\n"));
                 summary.sent++;
@@ -1788,7 +1802,10 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
       for (let p = queue.shift(); p !== undefined; p = queue.shift()) await scanPair(p);
     });
     await Promise.all(workers);
-    if (!manual && phase !== "post") await fusionReport(bot, ownerChatId).catch(err => console.warn("[Fusion] report failed:", err?.message));
+    if (!manual && phase !== "post" && Date.now() - lastFusionReportCheck >= 60_000) {
+      lastFusionReportCheck = Date.now();
+      await fusionReport(bot, ownerChatId).catch(err => console.warn("[Fusion] report failed:", err?.message));
+    }
   } finally {
     if (manual) autoManualRunning = false; else scanRunning[phase] = false;
   }
@@ -1815,7 +1832,12 @@ function restartAutoScanner(bot: TelegramBot, ownerChatId: number, lastSignalTim
       }, delay));
     };
     const closedEngines = autoConfig.binaryUseTech || autoConfig.binaryUseTrap || autoConfig.binaryUseBox || autoConfig.binaryUseTmaSr || autoConfig.binaryUseWeights;
-    if (autoConfig.binaryUseFusion) aligned(-8_000, "pre");
+    if (autoConfig.binaryUseFusion && autoConfig.fusionAlertDot) {
+      // Dot mode: re-read the forming candle every 15 s and alert the moment
+      // the signal appears (once per candle), like the indicator's alert dot.
+      autoScanTimers.push(setTimeout(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, "pre"), 2_000));
+      autoScanTimers.push(setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, "pre"), 5_000));
+    } else if (autoConfig.binaryUseFusion) aligned(-8_000, "pre");
     if (closedEngines || !autoConfig.binaryUseFusion) aligned(3_000, "post");
     return;
   }
@@ -2622,6 +2644,9 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
     const f = autoConfig.fusion, mark = (on: boolean) => (on ? "✅ " : "");
     const val = (field: string, label: string) => ({ text: `${label}: ${fusionFieldValue(field)}`, callback_data: `fus:set:${field}` });
     return { inline_keyboard: [
+      [{ text: "━━ وقت إرسال الإشارة ━━", callback_data: "auto:noop" }],
+      [{ text: `${mark(autoConfig.fusionAlertDot)}لحظة ظهور النقطة`, callback_data: "fus:alert:dot" },
+       { text: `${mark(!autoConfig.fusionAlertDot)}قبل إغلاق الشمعة`, callback_data: "fus:alert:close" }],
       [{ text: "━━ إعدادات RSI ━━", callback_data: "auto:noop" }],
       [1, 2, 3, 4, 5].map(n => ({ text: `RSI ${n}`, callback_data: `fus:rsi:${n}` })),
       [{ text: "━━ إعدادات الإشارات ━━", callback_data: "auto:noop" }],
@@ -2668,6 +2693,8 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       `${tg} | EMA ${f.trendEma} | ميل ${f.slopeBars} شموع | قوي ≥ ${f.strongSlope} ATR | الفريم الأعلى: ${f.useHtf ? `✅ EMA ${f.htfEma}` : "❌"}`,
       `<b>===== الدعم والمقاومة =====</b>`,
       `${sr} | بحث ${f.srLookback} | قوة ${f.srPivot} | قرب ${f.srZone} ATR | كسر ${f.srBreak} ATR`,
+      `<b>===== وقت الإرسال =====</b>`,
+      autoConfig.fusionAlertDot ? `⚡ لحظة ظهور النقطة (فحص كل 5 ثوانٍ)` : `⏳ قبل إغلاق الشمعة بـ 8 ثوانٍ`,
       ``,
       `<i>اضغط على أي إعداد لتعديله — يُحفظ ويُطبَّق فوراً على الإشارات التلقائية.</i>`,
     ].join("\n");
@@ -3267,6 +3294,13 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
     if (data.startsWith("fus:")) {
       const f = autoConfig.fusion;
       if (data.startsWith("fus:rsi:")) { await sendFusionMenu(chatId, msgId, Number(data.split(":")[2]) || 1); return; }
+      if (data === "fus:alert:dot" || data === "fus:alert:close") {
+        autoConfig.fusionAlertDot = data === "fus:alert:dot";
+        persistAutoConfig();
+        if (autoConfig.enabled) restartAutoScanner(bot, ownerChatId, lastSignalTimeLocal);  // scan cadence depends on it
+        await sendFusionMenu(chatId, msgId);
+        return;
+      }
       if (data.startsWith("fus:set:")) {
         const field = data.slice("fus:set:".length), key = fusionFieldKey(field), lim = FUSION_LIMITS[key];
         if (!lim) return;
