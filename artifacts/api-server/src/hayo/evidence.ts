@@ -72,8 +72,24 @@ function adxSeries(b: EvBar[], n = 14): { adx: number[]; dir: number[] } {
   }
   return { adx, dir };
 }
-/** FX trading day: rolls at 17:00 New York ≈ 22:00 UTC (21:00 in US summer time — ±1h). */
-const fxDay = (t: number) => Math.floor((t + 2 * 3_600_000) / 86_400_000);
+// FX trading day: rolls at 17:00 New York (DST-aware). The offset of New York
+// from UTC is looked up once per UTC hour (Intl) and cached.
+const nyOffCache = new Map<number, number>();
+const NY_FMT = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour12: false, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit" });
+function nyOffsetMs(t: number): number {
+  const h = Math.floor(t / 3_600_000);
+  let o = nyOffCache.get(h);
+  if (o === undefined) {
+    const parts = Object.fromEntries(NY_FMT.formatToParts(new Date(h * 3_600_000)).map(x => [x.type, x.value]));
+    const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24);
+    o = asUtc - h * 3_600_000;                       // −4 h (summer) or −5 h (winter)
+    nyOffCache.set(h, o);
+    if (nyOffCache.size > 20_000) nyOffCache.clear();
+  }
+  return o;
+}
+/** Index of the FX trading day containing t (a new day starts at 17:00 New York). */
+export const fxDay = (t: number) => Math.floor((t + nyOffsetMs(t) + 7 * 3_600_000) / 86_400_000);
 
 /**
  * Higher-timeframe direction at each low-TF bar, from HTF bars CLOSED by then —
@@ -107,15 +123,7 @@ export function evidenceSeries(b: EvBar[], htf: number[]): { X: Float64Array[]; 
     for (let j = Math.max(14, i - 500); j < i; j += 5) if (atr[j] > 0) { tot++; if (atr[j] < atr[i]) below++; }
     atrPct[i] = tot ? below / tot : 0.5;
   }
-  // prior trading day high/low
-  const pdh = new Array(n).fill(NaN), pdl = new Array(n).fill(NaN);
-  let curDay = NaN, curH = -Infinity, curL = Infinity, prevH = NaN, prevL = NaN;
-  for (let i = 0; i < n; i++) {
-    const d = fxDay(b[i].t);
-    if (d !== curDay) { if (!isNaN(curDay)) { prevH = curH; prevL = curL; } curDay = d; curH = -Infinity; curL = Infinity; }
-    pdh[i] = prevH; pdl[i] = prevL;
-    curH = Math.max(curH, b[i].high); curL = Math.min(curL, b[i].low);
-  }
+  const { pdh, pdl, ash, asl } = dayLevels(b);
   const warm = 60;
   const X: Float64Array[] = new Array(n);
   for (let i = 0; i < n; i++) {
@@ -136,9 +144,10 @@ export function evidenceSeries(b: EvBar[], htf: number[]): { X: Float64Array[]; 
     for (let j = Math.max(21, i - 2); j <= i && sweep === 0; j++) {
       let lo20 = Infinity, hi20 = -Infinity;
       for (let q = j - 20; q < j; q++) { lo20 = Math.min(lo20, b[q].low); hi20 = Math.max(hi20, b[q].high); }
-      const lo = isNaN(pdl[j]) ? lo20 : Math.min(lo20, pdl[j]), hi = isNaN(pdh[j]) ? hi20 : Math.max(hi20, pdh[j]);
-      if (b[j].low < lo && c[i] > lo) sweep = 1;
-      else if (b[j].high > hi && c[i] < hi) sweep = -1;
+      // a sweep of ANY of the known liquidity pools: prior-day H/L, Asian range H/L, 20-bar extreme
+      const lows = [lo20, pdl[j], asl[j]].filter(v => isFinite(v)), highs = [hi20, pdh[j], ash[j]].filter(v => isFinite(v));
+      if (lows.some(lv => b[j].low < lv && c[i] > lv)) sweep = 1;
+      else if (highs.some(hv => b[j].high > hv && c[i] < hv)) sweep = -1;
     }
     x[0] = stretch;
     x[1] = clip((c[i] - c[i - 1]) / a, 6);
@@ -154,6 +163,59 @@ export function evidenceSeries(b: EvBar[], htf: number[]): { X: Float64Array[]; 
     x[11] = stretch * atrPct[i];
   }
   return { X, warm };
+}
+
+/**
+ * Liquidity levels per bar, from CLOSED bars only: prior FX-day high/low and the
+ * current day's Asian range (00:00–07:00 UTC), usable once that range is complete.
+ */
+export function dayLevels(b: EvBar[]): { pdh: number[]; pdl: number[]; ash: number[]; asl: number[] } {
+  const n = b.length;
+  const pdh = new Array(n).fill(NaN), pdl = new Array(n).fill(NaN), ash = new Array(n).fill(NaN), asl = new Array(n).fill(NaN);
+  let curDay = NaN, curH = -Infinity, curL = Infinity, prevH = NaN, prevL = NaN;
+  let aDay = NaN, aH = -Infinity, aL = Infinity;
+  for (let i = 0; i < n; i++) {
+    const d = fxDay(b[i].t);
+    if (d !== curDay) { if (!isNaN(curDay)) { prevH = curH; prevL = curL; } curDay = d; curH = -Infinity; curL = Infinity; }
+    pdh[i] = prevH; pdl[i] = prevL;
+    const utcDay = Math.floor(b[i].t / 86_400_000), hr = new Date(b[i].t).getUTCHours();
+    if (utcDay !== aDay) { aDay = utcDay; aH = -Infinity; aL = Infinity; }
+    if (hr >= 7 && isFinite(aH)) { ash[i] = aH; asl[i] = aL; }        // range complete → a level
+    curH = Math.max(curH, b[i].high); curL = Math.min(curL, b[i].low);
+    if (hr < 7) { aH = Math.max(aH, b[i].high); aL = Math.min(aL, b[i].low); }
+  }
+  return { pdh, pdl, ash, asl };
+}
+
+/** Readable context of the latest bar for the decision card (no direction claims). */
+export interface EvidenceContext {
+  stretchAtr: number; er: number; trendDir: number; adx: number; rsi2: number; clv: number;
+  atrPct: number; htf: number; session: string; killzone: boolean;
+  pdh: number | null; pdl: number | null; asianHigh: number | null; asianLow: number | null;
+  sweep: 1 | -1 | 0; atr: number;
+}
+export function evidenceContext(b: EvBar[], htf: number[], barMs: number): { x: Float64Array | null; ctx: EvidenceContext | null } {
+  if (b.length < 80) return { x: null, ctx: null };
+  const { X } = evidenceSeries(b, htf);
+  const i = b.length - 1, x = X[i];
+  if (!x || x.some(v => !isFinite(v))) return { x: null, ctx: null };
+  const atr = atrSeries(b)[i], { adx, dir } = adxSeries(b), lv = dayLevels(b);
+  let below = 0, tot = 0;
+  const atrs = atrSeries(b);
+  for (let j = Math.max(14, i - 500); j < i; j += 5) if (atrs[j] > 0) { tot++; if (atrs[j] < atr) below++; }
+  const closeH = new Date(b[i].t + barMs).getUTCHours();
+  const session = closeH < 7 ? "آسيا" : closeH < 12 ? "لندن" : closeH < 16 ? "تداخل لندن/نيويورك" : closeH < 21 ? "نيويورك" : "بعد الإغلاق";
+  const killzone = (closeH >= 7 && closeH < 10) || (closeH >= 12 && closeH < 15);
+  const num = (v: number) => (isFinite(v) ? v : null);
+  return {
+    x,
+    ctx: {
+      stretchAtr: x[0], er: Math.abs(x[3]), trendDir: Math.sign(x[3]), adx: adx[i], rsi2: x[5] * 50 + 50, clv: x[6],
+      atrPct: tot ? below / tot : 0.5, htf: htf[i] ?? 0, session, killzone,
+      pdh: num(lv.pdh[i]), pdl: num(lv.pdl[i]), asianHigh: num(lv.ash[i]), asianLow: num(lv.asl[i]),
+      sweep: x[9] as 1 | -1 | 0, atr: dir.length ? atr : atr,
+    },
+  };
 }
 
 // ─── L2-regularised logistic regression (standardised features) ───────

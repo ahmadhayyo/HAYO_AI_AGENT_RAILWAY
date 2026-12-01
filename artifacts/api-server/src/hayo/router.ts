@@ -14,6 +14,8 @@ import {
   type StrategySignal, type FilterResult,
 } from "./market-analysis";
 import { technicalVerdict as unifiedVerdict } from "./tech-verdict";
+import { decide, type TechDecision } from "./tech-decision";
+import { refreshCalibrations } from "./tech-calib";
 
 // Spread cost (as % of a 1.5×ATR stop) above which a trade is not worth taking:
 // the entry alone already gives up this much of the risk. Measured on 2018-19
@@ -4427,6 +4429,7 @@ ${scanSummary}
           direction: "BUY" | "SELL" | "HOLD"; lean: "BUY" | "SELL" | "NEUTRAL"; score: number; confidence: number;
           agreement: number; reasons: string[]; gates: string[]; blockers: string[];
         };
+        let v0: ReturnType<typeof unifiedVerdict> | null = null;
         {
           const v = unifiedVerdict({
             strategies: strategySignals, filters: filterResults, adx,
@@ -4456,7 +4459,31 @@ ${scanSummary}
           for (const b of blockers.slice().reverse()) reasons.unshift(`⛔ ${b}`);
           const score = v.lean === "BUY" ? v.agreement : v.lean === "SELL" ? -v.agreement : 0;
           technicalVerdict = { direction, lean: v.lean, score, confidence: direction === "HOLD" ? Math.min(confidence, 30) : confidence, agreement: v.agreement, reasons, gates, blockers };
+          v0 = v;
         }
+
+        // ── Final decision (tech-decision.ts — the same function the bot uses):
+        // a CALIBRATED evidence model when one passed its out-of-sample gate for
+        // this timeframe, otherwise the rule-based verdict labelled as evidence
+        // agreement (not a win rate). Hard gates: data, news, extreme volatility, cost.
+        let decision: TechDecision | null = null;
+        try {
+          await refreshCalibrations();
+          const tfShort: Record<string, string> = { "1min": "1m", "5min": "5m", "15min": "15m", "30min": "30m", "1h": "1h", "4h": "4h", "1day": "1d" };
+          const tfMsMap: Record<string, number> = { "1min": 60_000, "5min": 300_000, "15min": 900_000, "30min": 1_800_000, "1h": 3_600_000, "4h": 14_400_000, "1day": 86_400_000 };
+          const evBars = candles.map((c, i) => ({ t: toUtcMs(c.datetime), open: opens[i], high: highs[i], low: lows[i], close: closes[i] }))
+            .filter(b => isFinite(b.t));
+          const hardGates: string[] = [];
+          if (dataQuality && !dataQuality.usable) hardGates.push(`بيانات السوق غير صالحة (${dataQuality.note})`);
+          if (newsRisk.dangerZone) hardGates.push(`خبر عالي التأثير: ${newsRisk.label}`);
+          if (volFilter && !volFilter.passed) hardGates.push("تقلب مفرط");
+          for (const g of technicalVerdict.gates) if (g.startsWith("تكلفة السبريد")) hardGates.push(g);
+          decision = decide({
+            tf: tfShort[input.timeframe] ?? input.timeframe, bars: evBars, barMs: tfMsMap[input.timeframe] ?? 900_000,
+            htfDir: htf.bias === "BUY" ? 1 : htf.bias === "SELL" ? -1 : 0,
+            verdict: v0!, hardGates, decimals,
+          });
+        } catch (e: any) { console.warn("[analyzeMarket] decision:", e?.message); }
 
         const marketContext = `═══════════════════════════════
 تحليل زوج ${input.pair} — الإطار الزمني: ${input.timeframe}
@@ -4494,14 +4521,23 @@ ${newsContext}
 ${htf.note}
 ⚖️ قاعدة MTF: الإشارات المتوافقة مع انحياز الإطار الأعلى أعلى احتمالاً؛ إشارة معاكسة للإطار الأعلى تحتاج تأكيداً أقوى (اعتبرها ارتداداً/سكالب قصير فقط).
 
-⚙️ الحُكم الفني الآلي (تجميع موضوعي لكل الطبقات): ${technicalVerdict.direction === "BUY" ? "🟢 شراء" : technicalVerdict.direction === "SELL" ? "🔴 بيع" : "🟡 انتظار"} — ثقة ${technicalVerdict.confidence}% (score ${technicalVerdict.score})
+⚙️ الحُكم الفني الآلي (تجميع موضوعي لكل الطبقات): ${technicalVerdict.direction === "BUY" ? "🟢 شراء" : technicalVerdict.direction === "SELL" ? "🔴 بيع" : "🟡 انتظار"} — توافق الأدلة ${technicalVerdict.agreement}% (ليست نسبة فوز)
 ${technicalVerdict.reasons.map(r => `  - ${r}`).join("\n")}
+${decision ? `
+🧪 الأدلة الخمس المستقلة:
+${decision.families.map(f => `  - ${f.name}: ${f.text}`).join("\n")}
+✅ القرار الفني النهائي للمنصة: ${decision.direction === "BUY" ? "🟢 شراء" : decision.direction === "SELL" ? "🔴 بيع" : "🟡 انتظار"} — ${decision.valueLabel}${decision.blockers.length ? `\n  ⛔ ${decision.blockers.join(" | ")}` : ""}` : ""}
 
 ملاحظة: الاتجاه الرئيسي ${trendFilter?.allowsBuy ? "📈 صاعد" : "📉 هابط"} — ${trendFilter?.allowsBuy ? "يفضّل الشراء" : "يفضّل البيع"}.`.trim();
 
         const systemPrompt = `أنت محلل أسواق مالية خبير ومتخصص في الفوركس والذهب والعملات الرقمية. ستحصل على تحليل شامل يتضمن مؤشرات تقنية متقدمة + إشارات من 15 استراتيجية تداول (منها بنية السوق وفيبوناتشي والدايفرجنس ونماذج الشموع) + نتائج فلاتر تأكيد + انحياز الإطار الأعلى (MTF) + فلتر أخبار حي + حُكم فني آلي.
 
-مهمتك: دمج جميع هذه المعطيات وإعطاء توصية نهائية متكاملة مع الالتزام بالقواعد التالية:
+دورك: "محامي الشيطان" — المنصة اتخذت "القرار الفني النهائي" من الأدلة. مهمتك أن تتحدّاه: ابحث عن أي سبب يجعل هذه الصفقة تفشل (مستوى قريب معاكس، إنهاك، خبر، تناقض بين الأطر، شمعة رفض، بيانات مشكوك بها).
+- إذا لم تجد سبباً جوهرياً للرفض: أعد نفس اتجاه القرار الفني (BUY أو SELL).
+- إذا وجدت سبباً جوهرياً: أعد HOLD (رفض) واذكر السبب بوضوح.
+- إذا كان القرار الفني "انتظار": أعد HOLD واشرح ما الذي ينقص — لا تخترع صفقة.
+- confidence = مدى اقتناعك برأيك (ليست نسبة فوز).
+راجع القرار في ضوء القواعد التالية:
 1. توافق الاستراتيجيات (هل الأغلبية تشير لنفس الاتجاه؟)
 2. الفلاتر (هل التوقيت والتقلب والاتجاه الرئيسي مناسبان؟)
 3. قوة الإشارة الإجمالية
@@ -4594,6 +4630,7 @@ ${technicalVerdict.reasons.map(r => `  - ${r}`).join("\n")}
           newsRisk,
           htf,
           technicalVerdict,
+          decision,
           results: settled.map((r, i) => {
             if (r.status === "fulfilled") return r.value;
             return {
