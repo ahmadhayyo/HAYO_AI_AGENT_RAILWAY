@@ -13,6 +13,7 @@ import {
   calcWilliamsR, calcPivotPoints, calcADX, calcStrategies, calcFilters, spreadCostPct, toUtcMs,
   type StrategySignal, type FilterResult,
 } from "./market-analysis";
+import { technicalVerdict as unifiedVerdict } from "./tech-verdict";
 
 // Spread cost (as % of a 1.5×ATR stop) above which a trade is not worth taking:
 // the entry alone already gives up this much of the risk. Measured on 2018-19
@@ -144,7 +145,7 @@ setTimeout(async () => {
 const BINARY_PAYOUT = Number(process.env.HAYO_BINARY_PAYOUT ?? 0.83);
 // Every journal source graded by price at expiry (no SL/TP). tg-box and
 // tg-tmasr were missing here, so their SL = entry made every one an instant loss.
-const BINARY_JOURNAL_SOURCES = new Set(["tg-bin", "tg-wgt", "tg-trap", "tg-box", "tg-tmasr", "tg-conv-bin", "tg-conv-shadow"]);
+const BINARY_JOURNAL_SOURCES = new Set(["tg-bin", "tg-wgt", "tg-trap", "tg-box", "tg-tmasr", "tg-tech", "tg-conv-bin", "tg-conv-shadow"]);
 async function evaluateSignalJournal(): Promise<void> {
   let open: any[] = [];
   try { open = await getOpenSignals(); } catch { return; }
@@ -3511,19 +3512,27 @@ const root = document.getElementById('root');`;
             const macd = calcMACD(closes);
             const bb   = calcBB(closes);
             const atr  = calcATR(highs, lows, closes);
+            const opens = candles.map((c: any) => parseFloat(c.open));
+            const volumes = candles.map((c: any) => parseFloat(c.volume) || 0);
+            const stoch = calcStochastic(closes, highs, lows);
+            const williamsR = calcWilliamsR(closes, highs, lows);
+            const adx = calcADX(highs, lows, closes);
+            const pivots = calcPivotPoints(highs, lows, closes, candles.map((c: any) => c.datetime));
 
-            const strategies = calcStrategies(closes, highs, lows, sma20, sma50, sma200, rsi, macd, bb, atr, undefined, undefined, undefined, undefined);
+            // All 16 strategies (as in the full analysis) + the unified verdict.
+            const strategies = calcStrategies(closes, highs, lows, sma20, sma50, sma200, rsi, macd, bb, atr, stoch, williamsR, adx, pivots, opens, volumes);
             const filters    = calcFilters(price, sma20, sma50, sma200, rsi, atr, closes, { highs, lows, market24x7: pair === "BTCUSD" || pair === "ETHUSD" });
+            const verdict    = unifiedVerdict({ strategies, filters, adx });
 
             const buySigs  = strategies.filter(s => s.signal === "BUY").length;
             const sellSigs = strategies.filter(s => s.signal === "SELL").length;
             const passedFilters = filters.filter(f => f.passed).length;
 
-            const dominant = buySigs > sellSigs ? "BUY" : sellSigs > buySigs ? "SELL" : "NEUTRAL";
-            const dominantCount = Math.max(buySigs, sellSigs);
-
-            const quality = dominantCount >= 3 && passedFilters >= 3 ? "HIGH" :
-                            dominantCount >= 2 && passedFilters >= 2 ? "MEDIUM" : "LOW";
+            // A side only when the verdict passes (agreement ≥ 70%, ≥ 4 strategies,
+            // every filter gate); otherwise show the lean as NEUTRAL with LOW/MEDIUM.
+            const dominant = verdict.direction === "HOLD" ? "NEUTRAL" : verdict.direction;
+            const dominantCount = verdict.agreeing;
+            const quality = verdict.direction !== "HOLD" ? "HIGH" : !verdict.evidence.length ? "MEDIUM" : "LOW";
 
             const avgStr = Math.round(strategies
               .filter(s => s.signal === dominant && s.signal !== "NEUTRAL")
@@ -3540,6 +3549,8 @@ const root = document.getElementById('root');`;
               passedFilters,
               totalFilters: filters.length,
               avgStrength: avgStr,
+              agreement: verdict.agreement,
+              blocker: verdict.blockers[0] ?? null,
               rsi: rsi.toFixed(1),
               timeframe: input.timeframe,
             };
@@ -4408,62 +4419,43 @@ ${scanSummary}
         // ── Deterministic Technical Verdict — objective aggregate of all layers ──
         // Independent of the AIs: weighted vote over strategies + filters + HTF,
         // gated by the live news filter. Gives a fast, reproducible read.
-        let technicalVerdict: { direction: "BUY" | "SELL" | "HOLD"; score: number; confidence: number; reasons: string[] };
+        // ── Technical verdict — the SAME decision function as the Telegram bot
+        // (tech-verdict.ts): regime-weighted strategy families, filters as real
+        // gates (volatility, session, RSI, main trend, higher timeframe), data
+        // quality and the live news window; then the spread-cost gate.
+        let technicalVerdict: {
+          direction: "BUY" | "SELL" | "HOLD"; lean: "BUY" | "SELL" | "NEUTRAL"; score: number; confidence: number;
+          agreement: number; reasons: string[]; gates: string[]; blockers: string[];
+        };
         {
-          const reasons: string[] = [];
-          let vote = 0; // >0 bullish, <0 bearish
-          // 1) Strategy consensus weighted by strength
-          for (const s of strategySignals) {
-            if (s.signal === "BUY") vote += s.strength / 100;
-            else if (s.signal === "SELL") vote -= s.strength / 100;
-          }
-          reasons.push(`الاستراتيجيات: ${buySigs} شراء / ${sellSigs} بيع (متوسط قوة ${avgStrength.toFixed(0)}%)`);
-          // 2) Filters (trend direction)
-          if (trendFilter) {
-            if (trendFilter.allowsBuy) { vote += 1.2; reasons.push("فلتر الاتجاه: صاعد ✅"); }
-            else { vote -= 1.2; reasons.push("فلتر الاتجاه: هابط ✅"); }
-          }
-          // 3) HTF bias (strong weight — top-down)
-          if (htf.bias === "BUY") { vote += 2; reasons.push(`الإطار الأعلى (${htf.interval}): صاعد 📈`); }
-          else if (htf.bias === "SELL") { vote -= 2; reasons.push(`الإطار الأعلى (${htf.interval}): هابط 📉`); }
+          const v = unifiedVerdict({
+            strategies: strategySignals, filters: filterResults, adx,
+            htfDir: htf.bias === "BUY" ? 1 : htf.bias === "SELL" ? -1 : 0,
+            newsDanger: newsRisk.dangerZone ? newsRisk.label : null,
+            poorData: dataQuality && !dataQuality.usable ? `${dataQuality.note} — ${dataSource}` : null,
+          });
+          const reasons = [...v.reasons], gates = [...v.gates], blockers = [...v.blockers];
+          let direction = v.direction;
+          let confidence = v.agreement;
+          if (htf.bias !== "NEUTRAL") reasons.push(`الإطار الأعلى (${htf.interval}): ${htf.bias === "BUY" ? "صاعد 📈" : "هابط 📉"}`);
           else reasons.push(`الإطار الأعلى (${htf.interval}): عرضي ↔️`);
-          // 4) Volatility/session context
-          if (volFilter && !volFilter.passed) reasons.push("⚠️ تقلب مفرط — خطر متزايد");
-          if (sessionFilter && !sessionFilter.passed) reasons.push("⚠️ خارج الجلسات الرئيسية");
-
-          const maxVote = strategySignals.length * 1 + 1.2 + 2; // rough normalizer
-          const norm = Math.max(-1, Math.min(1, vote / (maxVote * 0.55)));
-          let direction: "BUY" | "SELL" | "HOLD" = Math.abs(norm) < 0.18 ? "HOLD" : norm > 0 ? "BUY" : "SELL";
-          let confidence = Math.round(Math.abs(norm) * 100);
-
-          // 5) Trading-cost gate: on short timeframes the spread eats most of the stop.
+          // Trading-cost gate: on short timeframes the spread eats most of the stop.
           const costPct = spreadCostPct(input.pair, atr);
           if (COST_BLOCK_PCT > 0 && costPct !== null && costPct >= COST_BLOCK_PCT) {
+            gates.push(`تكلفة السبريد ≈ ${costPct.toFixed(0)}% من وقف الخسارة على هذا الإطار — استخدم إطاراً أعلى (1h أو أكثر)`);
+            blockers.push(gates[gates.length - 1]);
             direction = "HOLD";
-            confidence = Math.min(confidence, 20);
-            reasons.unshift(`⛔ تكلفة السبريد ≈ ${costPct.toFixed(0)}% من وقف الخسارة على هذا الإطار — الصفقة خاسرة إحصائياً قبل أن تبدأ؛ استخدم إطاراً أعلى (1h أو أكثر)`);
           } else if (costPct !== null && costPct >= COST_WARN_PCT) {
             confidence = Math.round(confidence * 0.7);
             reasons.unshift(`⚠️ تكلفة السبريد ≈ ${costPct.toFixed(0)}% من وقف الخسارة — مرتفعة`);
           }
-
-          // 5.5) Data-quality gate: never signal on a frozen or degenerate feed.
-          if (dataQuality && !dataQuality.usable) {
-            direction = "HOLD";
-            confidence = Math.min(confidence, 10);
-            reasons.unshift(`⛔ جودة البيانات (${dataSource}): ${dataQuality.note} — لا إشارة حتى تتوفر بيانات حية`);
-          }
-
-          // 6) LIVE news gate overrides
-          if (newsRisk.dangerZone) {
-            direction = "HOLD";
-            confidence = Math.min(confidence, 25);
-            reasons.unshift(`⛔ ${newsRisk.label}`);
-          } else if (newsRisk.cautionZone) {
+          if (!newsRisk.dangerZone && newsRisk.cautionZone) {
             confidence = Math.round(confidence * 0.7);
             reasons.unshift(`⚠️ ${newsRisk.label}`);
           }
-          technicalVerdict = { direction, score: Math.round(norm * 100), confidence, reasons };
+          for (const b of blockers.slice().reverse()) reasons.unshift(`⛔ ${b}`);
+          const score = v.lean === "BUY" ? v.agreement : v.lean === "SELL" ? -v.agreement : 0;
+          technicalVerdict = { direction, lean: v.lean, score, confidence: direction === "HOLD" ? Math.min(confidence, 30) : confidence, agreement: v.agreement, reasons, gates, blockers };
         }
 
         const marketContext = `═══════════════════════════════
@@ -4568,12 +4560,13 @@ ${technicalVerdict.reasons.map(r => `  - ${r}`).join("\n")}
                 duration, available: true, error: null,
               };
             } catch {
+              // An unreadable reply is not a vote: excluded from the consensus.
               return {
                 provider, providerName: PROVIDER_CONFIGS[provider].name,
                 icon: PROVIDER_CONFIGS[provider].icon, color: PROVIDER_CONFIGS[provider].color,
-                signal: "HOLD" as const, confidence: 50, reasoning: res.content.slice(0, 300),
+                signal: "HOLD" as const, confidence: 0, reasoning: res.content.slice(0, 300),
                 entryZone: "-", stopLoss: "-", takeProfit: "-", risk: "MEDIUM" as const,
-                duration, available: true, error: null,
+                duration, available: true, error: "رد غير صالح (ليس JSON) — مستبعد من التوافق",
               };
             }
           })

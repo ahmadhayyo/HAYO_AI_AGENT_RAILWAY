@@ -13,6 +13,7 @@ import { fetchOhlcFallback, dropFormingCandle, assessData, fetchRealtimePrice } 
 import { weightedVerdict, WEIGHT_MODELS, type WeightedVerdict } from "../hayo/weights-model";
 import { lastBarBoxOrTrap, lastBarTrap } from "../hayo/liquidity-trap";
 import { lastBarTmaSrSignal, type TmaSrBar } from "../hayo/tma-sr-strategy";
+import { technicalVerdict, aiDecisionGates, DEFAULT_MIN_AGREEMENT, type TechVerdict, type VerdictInput } from "../hayo/tech-verdict";
 import { lastBarFusionSignal, FUSION_HTF, fusionWarmup, normalizeFusion, DEFAULT_FUSION, FUSION_LIMITS, type FusionBar, type FusionSettings } from "../hayo/hayo-fusion";
 import { decideSignal, trapAgreement, TRAP_POLICY, WEIGHTS_MIN_GRADE, minGradeFor, setFastGradeOverride, type MinGrade } from "../hayo/signal-policy";
 import { runRecentBacktest, winRate, netStakes, margin95, type BacktestResult } from "../hayo/recent-backtest";
@@ -86,12 +87,13 @@ interface AutoConfig {
   binaryUseBox: boolean;       // breaker-box entries. Off: 39–50%; only its liquidity-trap reversal has an edge
   binaryUseFusion: boolean;    // main engine: the owner's HAYO ULTIMATE FUSION indicator (1 candle + G1/G2)
   binaryUseTrap: boolean;      // liquidity-trap reversal (optional since HAYO FUSION became the main engine)
+  binaryUseTech: boolean;      // technical analysis (unified verdict) when its agreement ≥ minConsensus
   fusion: FusionSettings;      // HAYO ULTIMATE FUSION inputs (same as the indicator's control panel)
 }
 
 const defaultAutoConfig: AutoConfig = {
   enabled: false,
-  minConsensus: 75,
+  minConsensus: 70,
   minAIConfidence: 70,
   pairs: Object.keys(PAIRS),
   timeframes: ["15m", "1h"],
@@ -104,6 +106,7 @@ const defaultAutoConfig: AutoConfig = {
   binaryUseBox: false,
   binaryUseFusion: true,
   binaryUseTrap: false,
+  binaryUseTech: false,
   fusion: normalizeFusion(DEFAULT_FUSION),
 };
 /**
@@ -135,8 +138,7 @@ const BINARY_PAYOUT = Number(process.env.HAYO_BINARY_PAYOUT ?? 0.83);
 const TF_MINUTES: Record<string, number> = { "1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440 };
 
 let autoConfig: AutoConfig = { ...defaultAutoConfig };
-let autoScanTimer: NodeJS.Timeout | null = null;
-let autoScanAlignTimer: NodeJS.Timeout | null = null;
+let autoScanTimers: NodeJS.Timeout[] = [];   // intervals + pending minute-align timeouts
 
 const SIGNAL_COOLDOWN_MS = 4 * 60 * 60 * 1000;
 
@@ -280,6 +282,13 @@ function autoMenuKeyboard(): TelegramBot.InlineKeyboardMarkup {
         ],
         [{ text: `${c.binaryUseFusion ? "✅" : "⬜"} 🎯 المحرك الأساسي: HAYO ULTIMATE FUSION`, callback_data: "auto:binfusion:toggle" }],
         [{ text: "⚙️ إعدادات HAYO ULTIMATE FUSION", callback_data: "fus:menu" }],
+        [{ text: `${c.binaryUseTech ? "✅" : "⬜"} 📊 التحليل الفني (تطابق ≥ ${c.minConsensus}%)`, callback_data: "auto:bintech:toggle" }],
+        ...(c.binaryUseTech ? [[
+          { text: `${c.minConsensus===65?"✅ ":""}65%`, callback_data: "auto:cons:65" },
+          { text: `${c.minConsensus===70?"✅ ":""}70%`, callback_data: "auto:cons:70" },
+          { text: `${c.minConsensus===75?"✅ ":""}75%`, callback_data: "auto:cons:75" },
+          { text: `${c.minConsensus===85?"✅ ":""}85%`, callback_data: "auto:cons:85" },
+        ]] : []),
         [{ text: `${c.binaryUseTrap ? "✅ فخ السيولة مفعّل" : "➕ تفعيل فخ السيولة"}`, callback_data: "auto:bintrap:toggle" }],
         [{ text: `${c.binaryUseTmaSr ? "✅ TMA/SR مفعّل" : "➕ تفعيل TMA/SR (50% — غير مُوصى)"}`, callback_data: "auto:bintmasr:toggle" }],
         [{ text: `${c.binaryUseBox ? "✅ الصناديق مفعّلة" : "➕ تفعيل الصناديق (≤50% — غير مُوصى)"}`, callback_data: "auto:binbox:toggle" }],
@@ -291,9 +300,10 @@ function autoMenuKeyboard(): TelegramBot.InlineKeyboardMarkup {
           { text: `${c.useAI ? "✅ " : ""}🤖 مع AI`, callback_data: "auto:ai:on" },
           { text: `${!c.useAI ? "✅ " : ""}⚡ بدون AI (فني)`, callback_data: "auto:ai:off" },
         ],
-        [{ text: `━━ الحد الأدنى للتوافق الفني: ${c.minConsensus}% ━━`, callback_data: "auto:noop" }],
+        [{ text: `━━ الحد الأدنى للتطابق الفني: ${c.minConsensus}% ━━`, callback_data: "auto:noop" }],
         [
           { text: `${c.minConsensus===65?"✅ ":""}65%`, callback_data: "auto:cons:65" },
+          { text: `${c.minConsensus===70?"✅ ":""}70%`, callback_data: "auto:cons:70" },
           { text: `${c.minConsensus===75?"✅ ":""}75%`, callback_data: "auto:cons:75" },
           { text: `${c.minConsensus===85?"✅ ":""}85%`, callback_data: "auto:cons:85" },
         ],
@@ -425,7 +435,11 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
   // Never serve candles older than half a bar: a 3-minute cache made the
   // 1-minute models decide on bars up to 3 closes old.
   const ttl = Math.min(CACHE_TTL_MS, (INTERVAL_MIN[tfCfg.interval] ?? 3) * 30_000);
-  if (cached && Date.now() - cached.ts < ttl) {
+  // ...and never across a candle close: data fetched before the current candle
+  // opened lacks the candle that just closed (the post-close scan needs it).
+  const barMs = (INTERVAL_MIN[tfCfg.interval] ?? 3) * 60_000;
+  const sameBar = cached && Math.floor(cached.ts / barMs) === Math.floor(Date.now() / barMs);
+  if (cached && sameBar && Date.now() - cached.ts < ttl) {
     console.log(`[Bot] Cache hit: ${cacheKey} (${Math.round((Date.now()-cached.ts)/1000)}s old)`);
     return cached.data;
   }
@@ -929,8 +943,6 @@ function firstNumber(v: unknown): number {
 }
 
 const MIN_RR = 1.5;          // minimum reward:risk for levels we publish
-// Counter-trend filter on by default; HAYO_COUNTER_TREND_BLOCK=0 disables it.
-const COUNTER_TREND_BLOCK = process.env.HAYO_COUNTER_TREND_BLOCK !== "0";
 /** Direction of the higher-timeframe bias line built by computeHtfBias: 1 up, -1 down, 0 flat/unknown. */
 function htfDirOf(text: unknown): 1 | -1 | 0 {
   const t = String(text ?? "");
@@ -961,6 +973,7 @@ interface Recommendation {
   levelsFrom: "AI" | "ATR" | "";
   reasons: string[];
   blockers: string[];
+  tech?: TechVerdict;
   costPct: number | null;
   expiry?: number;                          // binary: expiry in candles
   expiryFrom?: "AI" | "ADX" | "fixed" | "model";
@@ -974,62 +987,51 @@ export function computeRecommendation(
   d: Awaited<ReturnType<typeof fetchMarket>>,
   aiResults: any[],
   news: NewsEvent[] = [],
+  opts: { minAgreement?: number } = {},
 ): Recommendation {
-  const buys = d.strategies.filter((s: Sig) => s.signal === "BUY");
-  const sells = d.strategies.filter((s: Sig) => s.signal === "SELL");
-  const trendF = d.filters.find((f: any) => f.id === "trend_filter");
-  const trendUp = trendF ? trendF.allowsBuy : null;
+  // ONE technical decision for the bot and the web page (hayo/tech-verdict.ts):
+  // regime-weighted strategy families, filters as real gates, trend + HTF.
+  const danger = news.find(e => e.impact === "High" && e.minutesUntil !== null && Math.abs(e.minutesUntil) <= 15);
+  const vin: VerdictInput = {
+    strategies: d.strategies as Sig[], filters: d.filters as any[], adx: (d as any).ADX ?? null,
+    htfDir: htfDirOf((d as any).htfBias),
+    newsDanger: danger ? `${danger.currency} ${danger.title} خلال 15 دقيقة` : null,
+    poorData: (d as any).poorData ? `${(d as any).qualityNote} — ${(d as any).dataSource}` : null,
+    minAgreement: opts.minAgreement ?? DEFAULT_MIN_AGREEMENT,
+  };
+  const tech = technicalVerdict(vin);
   const ai = aiConsensus(aiResults);
 
   let dir: "BUY" | "SELL" | "HOLD";
   let conf: number;
-  const reasons: string[] = [`الاستراتيجيات ${buys.length}🟢 / ${sells.length}🔴`];
-  if (trendUp !== null) reasons.push(`الاتجاه الرئيسي ${trendUp ? "صاعد 📈" : "هابط 📉"}`);
+  const reasons: string[] = [...tech.reasons];
+  const blockers: string[] = [];
 
   if (ai.answered > 0) {
-    // FINAL DECISION = the answer most AI models agree on.
+    // With AI: the answer most models agree on — but only as a CONFIRMATION of
+    // the technical evidence, and inside the same factual gates.
     dir = ai.label === "SPLIT" ? "HOLD" : ai.label;
     conf = ai.avgConf;
     reasons.push(`أصوات AI: ${ai.buys} شراء · ${ai.sells} بيع · ${ai.holds} انتظار من ${ai.answered}`);
     reasons.push(ai.label === "SPLIT"
       ? "تعادل في الأصوات — لا توافق كافٍ"
       : `القرار الأكثر توافقاً: ${ai.label === "BUY" ? "شراء" : ai.label === "SELL" ? "بيع" : "انتظار"} (${ai.votes}/${ai.answered})`);
+    if (dir !== "HOLD") blockers.push(...aiDecisionGates(tech, dir, vin));
+    // Quorum: "the answer most models agree on" needs at least 2 models answering.
+    if (ai.answered < MIN_AI_ANSWERS) {
+      blockers.push(`استجاب ${ai.answered} من ${aiResults.length} نماذج AI فقط — القرار التوافقي يحتاج ${MIN_AI_ANSWERS} نماذج على الأقل (تحقق من مفاتيح/رصيد النماذج)`);
+    }
   } else {
-    // No model answered → fall back to the weighted technical vote.
-    let vote = 0;
-    for (const s of d.strategies as Sig[]) { if (s.signal === "BUY") vote += s.strength / 100; else if (s.signal === "SELL") vote -= s.strength / 100; }
-    if (trendUp === true) vote += 1.2; else if (trendUp === false) vote -= 1.2;
-    const norm = Math.max(-1, Math.min(1, vote / ((d.strategies.length + 1.2) * 0.5)));
-    dir = Math.abs(norm) < 0.18 ? "HOLD" : norm > 0 ? "BUY" : "SELL";
-    conf = Math.round(Math.abs(norm) * 100);
-    reasons.push("لا نماذج AI متاحة — قرار فني من الاستراتيجيات");
+    // Technical only: the verdict itself (agreement ≥ threshold, ≥ 4 strategies, all gates).
+    dir = tech.direction;
+    conf = tech.agreement;
+    blockers.push(...tech.blockers);
+    if (aiResults.length > 0) blockers.push(`لم يستجب أي نموذج AI من ${aiResults.length} (تحقق من مفاتيح/رصيد النماذج)`);
   }
 
-  // ── Safety gates (external facts, not opinions): turn the verdict into "wait" ──
-  const blockers: string[] = [];
   let costPct = spreadCostPct(pair, d.ATR);
   const binary = (d as any).binary as { expiry: number; tfMin: number } | undefined;
   // Binary options pay a fixed amount at expiry: no stop, no spread → no cost gate.
-  const danger = news.find(e => e.impact === "High" && e.minutesUntil !== null && Math.abs(e.minutesUntil) <= 15);
-  if (danger) blockers.push(`خبر عالي التأثير ${danger.currency} ${danger.title} خلال 15 دقيقة`);
-  // Counter-trend filter: no trade AGAINST both the main trend (price vs SMA200)
-  // and the higher-timeframe trend. One of them opposing is only a warning.
-  if (dir !== "HOLD" && COUNTER_TREND_BLOCK) {
-    const side = dir === "BUY" ? 1 : -1;
-    const mainDir = trendUp === true ? 1 : trendUp === false ? -1 : 0;
-    const htf = htfDirOf((d as any).htfBias);
-    if (mainDir === -side && htf === -side) {
-      blockers.push(`عكس الاتجاه: الاتجاه الرئيسي (SMA200) والإطار الأعلى كلاهما ${side > 0 ? "هابط" : "صاعد"} — لا ${side > 0 ? "شراء" : "بيع"} عكسهما`);
-    } else if (mainDir === -side || htf === -side) {
-      reasons.push(`⚠️ ${side > 0 ? "الشراء" : "البيع"} عكس ${mainDir === -side ? "الاتجاه الرئيسي" : "الإطار الأعلى"}`);
-    }
-  }
-
-  // Quorum: "the answer most models agree on" needs at least 2 models answering.
-  if (aiResults.length > 0 && ai.answered < MIN_AI_ANSWERS) {
-    blockers.push(`استجاب ${ai.answered} من ${aiResults.length} نماذج AI فقط — القرار التوافقي يحتاج ${MIN_AI_ANSWERS} نماذج على الأقل (تحقق من مفاتيح/رصيد النماذج)`);
-  }
-  if ((d as any).poorData) blockers.push(`بيانات السوق غير صالحة (${(d as any).qualityNote} — ${(d as any).dataSource}) — لا توصية على بيانات غير حية`);
   if (blockers.length) dir = "HOLD";
 
   // ── Levels: AI levels only if they are sane, otherwise ATR-based ──
@@ -1081,7 +1083,7 @@ export function computeRecommendation(
     else if (votes.length) { expiry = votes[Math.floor((votes.length - 1) / 2)]; expiryFrom = "AI"; }
     else { const adx = d.ADX?.adx ?? 20; expiry = adx >= 30 ? 10 : adx >= 25 ? 7 : adx >= 20 ? 5 : 3; expiryFrom = "ADX"; }
   }
-  return { dir, conf, entry, sl, tp, rr, levelsFrom, reasons, blockers, costPct, expiry, expiryFrom };
+  return { dir, conf, entry, sl, tp, rr, levelsFrom, reasons, blockers, costPct, expiry, expiryFrom, tech };
 }
 
 function buildRecommendation(
@@ -1290,7 +1292,7 @@ async function ownerUserId(): Promise<number | null> {
 
 const journalDedup = new Map<string, number>();
 async function journalRecommendation(pair: string, interval: string, rec: Recommendation, source: string, convergenceProfile?: string, extraNote?: string): Promise<number | null> {
-  const isBinary = source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-fusion" || source === "tg-conv-bin" || source === "tg-conv-shadow";
+  const isBinary = source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-fusion" || source === "tg-tech" || source === "tg-conv-bin" || source === "tg-conv-shadow";
   if (rec.dir === "HOLD" || !isFinite(rec.entry) || (!isBinary && !isFinite(rec.sl))) return null;
   const key = `${pair}|${interval}|${rec.dir}|${source}`;
   const dedupMs = isBinary ? 60 * 1000 : 30 * 60 * 1000;
@@ -1464,7 +1466,6 @@ function backtestReport(results: BacktestResult[]): string {
   return out.join("\n");
 }
 
-let autoScanRunning = false;
 let autoManualRunning = false;
 
 /**
@@ -1509,11 +1510,20 @@ async function fusionReport(bot: TelegramBot, chatId: number): Promise<void> {
 
 interface ScanSummary { checked: number; sent: number; busy?: boolean; lines: string[] }
 
-async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTimeLocal: Map<string, number>, manual = false): Promise<ScanSummary> {
+/**
+ * Binary scan phase: "pre" = 8 s before a minute closes (HAYO FUSION pre-alert
+ * on the forming candle); "post" = 3 s after a minute opens (engines that read
+ * the candle that just closed: technical analysis, trap/box, TMA/SR, weights);
+ * "all" = both (manual scan, forex mode).
+ */
+type ScanPhase = "all" | "pre" | "post";
+const scanRunning: Record<ScanPhase, boolean> = { all: false, pre: false, post: false };
+
+async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTimeLocal: Map<string, number>, manual = false, phase: ScanPhase = "all"): Promise<ScanSummary> {
   const summary: ScanSummary = { checked: 0, sent: 0, lines: [] };
   if (!autoConfig.enabled && !manual) return summary;
-  if (manual ? autoManualRunning : autoScanRunning) { summary.busy = true; return summary; }
-  if (manual) autoManualRunning = true; else autoScanRunning = true;
+  if (manual ? autoManualRunning : scanRunning[phase]) { summary.busy = true; return summary; }
+  if (manual) autoManualRunning = true; else scanRunning[phase] = true;
   try {
     const { pairs, timeframes, minConsensus, minAIConfidence, useAI } = autoConfig;
     console.log(`[AutoScan] Scanning ${pairs.length} pairs × ${timeframes.length} TFs (${useAI ? "AI" : "technical"})`);
@@ -1555,7 +1565,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             const live = fusionData as any;
             const livePx = Number(live.livePrice);
             const fusion = autoConfig.fusion;
-            if (autoConfig.binaryUseFusion && !live.poorData && bars.length >= fusionWarmup(fusion) + 2 && livePx > 0
+            if (phase !== "post" && autoConfig.binaryUseFusion && !live.poorData && bars.length >= fusionWarmup(fusion) + 2 && livePx > 0
                 && Date.now() - Number(live.liveAt) < 15_000
                 && lastClosedMs + tfMs === formingMs && closesInMs <= 20_000) {
               const asRsiBars = (d: any): FusionBar[] => (d?.candles || []).map((c: any) => ({
@@ -1585,6 +1595,41 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
                 ].join("\n"));
                 summary.sent++;
                 summary.lines.push(`🚨 ${label}: HAYO FUSION — ${ev.dir === "BUY" ? "شراء" : "بيع"} (${ev.votes}/5) — أُرسلت`);
+              }
+            }
+            if (phase === "pre") continue;                       // closed-candle engines run after the close
+            // 📊 Technical analysis (the same unified verdict as the manual
+            // analysis) on the candle that just closed: a signal when the
+            // regime-weighted agreement ≥ the chosen threshold and every gate
+            // passes. Checked once per candle, right after it closes.
+            if (autoConfig.binaryUseTech && !(fusionData as any).poorData && closedBarAgeMs(fusionData, tfMin) < 20_000) {
+              const pre = technicalVerdict({ strategies: (fusionData as any).strategies, filters: (fusionData as any).filters, adx: (fusionData as any).ADX ?? null, minAgreement: autoConfig.minConsensus });
+              const stratKey = `${key}:tech`;
+              const candleTime = Number(bars[bars.length - 1]?.time) * 1000;
+              if (!pre.evidence.length && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
+                fusionSignalSeenAt.set(stratKey, candleTime);
+                const [news, htfBias] = await Promise.all([fetchEconomicNews(pair), computeHtfBias(pair, tf)]);
+                const td: any = { ...fusionData, htfBias, binary: { expiry: autoConfig.binaryExpiry, tfMin } };
+                const rec = computeRecommendation(pair, td, [], news, { minAgreement: autoConfig.minConsensus });
+                if (rec.dir === "HOLD") {
+                  summary.lines.push(`⛔ ${label}: فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}% — ${rec.blockers[0] ?? "انتظار"}`);
+                } else {
+                  const t = rec.tech!, n = rec.expiry ?? 5, isBuy = rec.dir === "BUY";
+                  await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-tech", undefined,
+                    `TECH;agree:${t.agreement};n:${t.agreeing}/${t.agreeing + t.opposing};regime:${t.regime}`);
+                  await sendHtmlSafe(bot, ownerChatId, [
+                    `📊 <b>التحليل الفني — إشارة تلقائية</b>`,
+                    `💱 ${PAIRS[pair].label} | ⏱ ${TIMEFRAMES[tf].label}`,
+                    isBuy ? `🟢 <b>شراء (CALL)</b>` : `🔴 <b>بيع (PUT)</b>`,
+                    `🎯 تطابق <b>${t.agreement}%</b> — ${t.agreeing} استراتيجية مع، ${t.opposing} ضد`,
+                    ...t.reasons.filter(r => !r.startsWith("الاستراتيجيات")).map(r => `• ${r}`),
+                    `✅ الفلاتر: التقلب، الجلسة، RSI، الاتجاه — اجتازت`,
+                    `▶️ ادخل الآن — المدة: <b>${n} ${n === 1 ? "شمعة" : "شموع"}</b> (${n * tfMin} د)`,
+                  ].join("\n"));
+                  binaryBusyUntil.set(stratKey, Date.now() + n * tfMin * 60_000);
+                  summary.sent++;
+                  summary.lines.push(`🚨 ${label}: فني ${isBuy ? "شراء" : "بيع"} ${t.agreement}% — أُرسلت`);
+                }
               }
             }
             if (!(fusionData as any).poorData && bars.length >= 150 && (autoConfig.binaryUseTrap || autoConfig.binaryUseBox)) {
@@ -1691,9 +1736,10 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             summary.lines.push(`⚠️ ${label}: بيانات غير صالحة من ${(d as any).dataSource} (${(d as any).qualityNote}) — تم التخطي`);
             continue;
           }
-          const cons = calcConsensus(d.strategies);
-          if (cons.direction === "NEUTRAL" || cons.pct < minConsensus) {
-            summary.lines.push(`➖ ${label}: توافق فني غير كافٍ (${cons.buys}🟢 ${cons.sells}🔴)`);
+          // Cheap pre-check on the unified verdict before news / HTF / AI calls.
+          const pre = technicalVerdict({ strategies: d.strategies, filters: d.filters, adx: (d as any).ADX ?? null, minAgreement: minConsensus });
+          if (pre.evidence.length) {
+            summary.lines.push(`➖ ${label}: ${pre.evidence[0]} (${pre.agreement}%)`);
             continue;
           }
 
@@ -1703,17 +1749,17 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           let msg: string;
           if (useAI) {
             const aiResults = await runAI(pair, tf, d, news, chart, htfBias);
-            rec = computeRecommendation(pair, d, aiResults, news);
+            rec = computeRecommendation(pair, d, aiResults, news, { minAgreement: minConsensus });
             const ai = aiConsensus(aiResults);
-            if (rec.dir !== cons.direction || ai.avgConf < minAIConfidence) {
-              summary.lines.push(`🤖 ${label}: فني ${cons.direction === "BUY" ? "شراء" : "بيع"} لكن قرار AI ${rec.dir === "BUY" ? "شراء" : rec.dir === "SELL" ? "بيع" : "انتظار"} (ثقة ${ai.avgConf}%)${rec.blockers.length ? " — " + rec.blockers[0] : ""}`);
+            if (rec.dir === "HOLD" || ai.avgConf < minAIConfidence) {
+              summary.lines.push(`🤖 ${label}: فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}% لكن قرار AI ${rec.dir === "BUY" ? "شراء" : rec.dir === "SELL" ? "بيع" : "انتظار"} (ثقة ${ai.avgConf}%)${rec.blockers.length ? " — " + rec.blockers[0] : ""}`);
               continue;
             }
             await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, autoConfig.binary ? "tg-bin" : "tg-auto");
             msg = buildAIMsg(pair, tf, d, aiResults, true, news, htfBias, await journalStatsLine(autoConfig.binary));
           } else {
-            rec = computeRecommendation(pair, d, [], news);
-            if (rec.dir !== cons.direction) {
+            rec = computeRecommendation(pair, d, [], news, { minAgreement: minConsensus });
+            if (rec.dir === "HOLD") {
               summary.lines.push(`⛔ ${label}: ${rec.blockers[0] || "القرار الفني النهائي انتظار"}`);
               continue;
             }
@@ -1725,7 +1771,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           else lastSignalTimeLocal.set(key, Date.now());
           summary.sent++;
           summary.lines.push(`🚨 ${label}: ${rec.dir === "BUY" ? "🟢 شراء" : "🔴 بيع"} — أُرسلت إشارة`);
-          console.log(`[AutoScan] 🚨 Signal: ${key} ${rec.dir} (tech ${cons.pct}%)`);
+          console.log(`[AutoScan] 🚨 Signal: ${key} ${rec.dir} (tech ${rec.tech?.agreement ?? 0}%)`);
           await sendCompactSignal(bot, ownerChatId, {
             title: `📈 إشارة تلقائية${useAI ? " — AI" : " — فني"}`, pair, tf, dir: rec.dir as "BUY" | "SELL",
             entry: rec.entry, fmt: d.fmt, strengthPct: rec.conf, at: typeof (d as any).liveAt === "number" ? (d as any).liveAt : Date.now(),
@@ -1742,43 +1788,40 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
       for (let p = queue.shift(); p !== undefined; p = queue.shift()) await scanPair(p);
     });
     await Promise.all(workers);
-    if (!manual) await fusionReport(bot, ownerChatId).catch(err => console.warn("[Fusion] report failed:", err?.message));
+    if (!manual && phase !== "post") await fusionReport(bot, ownerChatId).catch(err => console.warn("[Fusion] report failed:", err?.message));
   } finally {
-    if (manual) autoManualRunning = false; else autoScanRunning = false;
+    if (manual) autoManualRunning = false; else scanRunning[phase] = false;
   }
   return summary;
 }
 
 function restartAutoScanner(bot: TelegramBot, ownerChatId: number, lastSignalTimeLocal: Map<string, number>) {
-  if (autoScanTimer) {
-    clearInterval(autoScanTimer);
-    autoScanTimer = null;
-  }
-  if (autoScanAlignTimer) {
-    clearTimeout(autoScanAlignTimer);
-    autoScanAlignTimer = null;
-  }
+  for (const t of autoScanTimers) { clearInterval(t); clearTimeout(t); }
+  autoScanTimers = [];
   if (!autoConfig.enabled) return;
   const interval = autoConfig.binary ? 1 : autoConfig.intervalMinutes;
   const ms = interval * 60 * 1000;
   console.log(`[AutoScan] Started — interval ${interval}min, pairs: ${autoConfig.pairs.join(",")}, TFs: ${autoConfig.timeframes.join(",")}`);
   if (autoConfig.binary) {
-    // Binary scans are minute-aligned. With HAYO FUSION: 8 s BEFORE each minute closes,
-    // so its NEXT CANDLE alert lands before the entry candle opens. Otherwise
-    // 3 s after a minute opens, so closed-candle signals reach its start.
-    const offset = autoConfig.binaryUseFusion ? -8_000 : 3_000;
-    let delay = 60_000 - (Date.now() % 60_000) + offset;
-    if (delay < 1_000) delay += 60_000;
-    autoScanAlignTimer = setTimeout(() => {
-      autoScanAlignTimer = null;
-      runAutoScan(bot, ownerChatId, lastSignalTimeLocal);
-      autoScanTimer = setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal), ms);
-    }, delay);
+    // Binary scans are minute-aligned: the HAYO FUSION pre-alert 8 s BEFORE each
+    // minute closes (its NEXT CANDLE alert lands before the entry candle opens),
+    // and the closed-candle engines 3 s AFTER a minute opens.
+    const aligned = (offset: number, phase: ScanPhase) => {
+      let delay = 60_000 - (Date.now() % 60_000) + offset;
+      if (delay < 1_000) delay += 60_000;
+      autoScanTimers.push(setTimeout(() => {
+        runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, phase);
+        autoScanTimers.push(setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal, false, phase), ms));
+      }, delay));
+    };
+    const closedEngines = autoConfig.binaryUseTech || autoConfig.binaryUseTrap || autoConfig.binaryUseBox || autoConfig.binaryUseTmaSr || autoConfig.binaryUseWeights;
+    if (autoConfig.binaryUseFusion) aligned(-8_000, "pre");
+    if (closedEngines || !autoConfig.binaryUseFusion) aligned(3_000, "post");
     return;
   }
   // Run once immediately
-  setTimeout(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal), 2000);
-  autoScanTimer = setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal), ms);
+  autoScanTimers.push(setTimeout(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal), 2000));
+  autoScanTimers.push(setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal), ms));
 }
 
 // ─── Convergence Config ──────────────────────────────────────────────
@@ -3205,6 +3248,7 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
     if (data === "auto:mode:forex" || data === "auto:mode:binary") {
       autoConfig.binary = data === "auto:mode:binary";
       if (autoConfig.binary) autoConfig.intervalMinutes = 1;
+      if (autoConfig.enabled) restartAutoScanner(bot, ownerChatId, lastSignalTimeLocal); // binary scans are minute-aligned
       await sendAutoMenu(chatId, msgId);
       return;
     }
@@ -3216,6 +3260,7 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
     }
     if (data === "auto:binweights:toggle") {
       autoConfig.binaryUseWeights = !autoConfig.binaryUseWeights;
+      if (autoConfig.enabled) restartAutoScanner(bot, ownerChatId, lastSignalTimeLocal);
       await sendAutoMenu(chatId, msgId);
       return;
     }
@@ -3242,18 +3287,19 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       await sendFusionMenu(chatId, msgId);
       return;
     }
-    if (data === "auto:binfusion:toggle" || data === "auto:bintrap:toggle") {
-      if (data === "auto:binfusion:toggle") {
-        autoConfig.binaryUseFusion = !autoConfig.binaryUseFusion;
-        // the scan timing depends on it (8 s before vs 3 s after the minute)
-        if (autoConfig.enabled) restartAutoScanner(bot, ownerChatId, lastSignalTimeLocal);
-      } else autoConfig.binaryUseTrap = !autoConfig.binaryUseTrap;
+    if (data === "auto:bintech:toggle") {
+      autoConfig.binaryUseTech = !autoConfig.binaryUseTech;
+      if (autoConfig.enabled) restartAutoScanner(bot, ownerChatId, lastSignalTimeLocal); // adds/removes the after-close pass
       await sendAutoMenu(chatId, msgId);
       return;
     }
-    if (data === "auto:bintmasr:toggle" || data === "auto:binbox:toggle") {
-      if (data === "auto:bintmasr:toggle") autoConfig.binaryUseTmaSr = !autoConfig.binaryUseTmaSr;
+    if (["auto:binfusion:toggle", "auto:bintrap:toggle", "auto:bintmasr:toggle", "auto:binbox:toggle"].includes(data)) {
+      if (data === "auto:binfusion:toggle") autoConfig.binaryUseFusion = !autoConfig.binaryUseFusion;
+      else if (data === "auto:bintrap:toggle") autoConfig.binaryUseTrap = !autoConfig.binaryUseTrap;
+      else if (data === "auto:bintmasr:toggle") autoConfig.binaryUseTmaSr = !autoConfig.binaryUseTmaSr;
       else autoConfig.binaryUseBox = !autoConfig.binaryUseBox;
+      // the scan passes depend on the engines (pre-close FUSION / post-close others)
+      if (autoConfig.enabled) restartAutoScanner(bot, ownerChatId, lastSignalTimeLocal);
       await sendAutoMenu(chatId, msgId);
       return;
     }
