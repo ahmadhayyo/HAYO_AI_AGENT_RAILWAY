@@ -117,6 +117,7 @@ interface TradingData {
     value: number;
     valueLabel: string;
     H: number | null;
+    expiryLabel?: string;
     breakEven: number;
     calibrated: { H: number; pUp: number; dir: "BUY" | "SELL" | "HOLD"; prob: number; thr: number; oos: { trades: number; wr: number; lo95: number; randomP: number; from: number; to: number } }[];
     families: { id: string; name: string; lean: 1 | -1 | 0; text: string }[];
@@ -1070,7 +1071,9 @@ function ConsensusBanner({ results, news, verdict, decision }: { results: Analys
           {available.length}/{results.length} نماذج
         </div>
         {down.length > 0 && (
-          <div className="mt-1 text-[11px] text-amber-400">⚠️ معطّل: {down.map(r => r.providerName).join("، ")}</div>
+          <div className="mt-1 text-[11px] text-amber-400 max-w-[260px]">
+            {down.map(r => <div key={r.provider}>⚠️ {r.providerName}: {(r.error || r.reasoning || "لا رد").slice(0, 80)}</div>)}
+          </div>
         )}
         {hasUrgentNews && (
           <div className="mt-2 text-xs text-red-400 flex items-center gap-1">
@@ -1814,8 +1817,12 @@ export default function TradingAnalysis() {
                     </div>
                   </div>
                   {tradingData.decision && (
-                    <div className={`mb-2 rounded-lg px-3 py-2 text-xs ${tradingData.decision.source === "calibrated" ? "bg-emerald-500/10 text-emerald-200" : "bg-white/5 text-white/70"}`}>
-                      {tradingData.decision.source === "calibrated" ? "🎯 " : "ℹ️ "}{tradingData.decision.valueLabel}
+                    <div className="mb-2 space-y-1">
+                      <div className="text-sm font-semibold text-white/90">{tradingData.decision.summary}</div>
+                      <div className="text-xs text-white/70">⌛ المدة: {tradingData.decision.expiryLabel ?? (tradingData.decision.H ? `${tradingData.decision.H} شمعة` : "غير مُعايَرة")}</div>
+                      <div className={`rounded-lg px-3 py-2 text-xs ${tradingData.decision.source === "calibrated" ? "bg-emerald-500/10 text-emerald-200" : "bg-white/5 text-white/70"}`}>
+                        {tradingData.decision.source === "calibrated" ? "🎯 " : "ℹ️ "}{tradingData.decision.valueLabel}
+                      </div>
                     </div>
                   )}
                   {tradingData.decision?.families?.length ? (
@@ -1855,7 +1862,7 @@ export default function TradingAnalysis() {
                   currentPrice={tradingData.currentPrice}
                   timeframe={selectedTf}
                   direction={(tradingData.decision?.direction ?? tradingData.technicalVerdict?.direction)}
-                  confidence={tradingData.technicalVerdict?.confidence}
+                  confidence={tradingData.decision?.value ?? tradingData.technicalVerdict?.confidence}
                   logging={journalLogMut.isPending}
                   onLog={(p) => journalLogMut.mutate({
                     pair: selectedPair,
@@ -1864,7 +1871,7 @@ export default function TradingAnalysis() {
                     entry: p.entry,
                     stopLoss: p.stopLoss,
                     takeProfit: p.takeProfit,
-                    confidence: tradingData.technicalVerdict?.confidence ?? 0,
+                    confidence: tradingData.decision?.value ?? tradingData.technicalVerdict?.confidence ?? 0,
                     source: "manual",
                   })}
                 />

@@ -20,14 +20,16 @@ import { activeCalibrations, calibratedProb, BREAK_EVEN, type TechCalib } from "
 
 export interface FamilyReading { id: "trend" | "location" | "liquidity" | "momentum" | "timing"; name: string; lean: 1 | -1 | 0; text: string }
 export interface CalibratedRead { H: number; pUp: number; dir: "BUY" | "SELL" | "HOLD"; prob: number; thr: number;
-  oos: { trades: number; wr: number; lo95: number; randomP: number; from: number; to: number } }
+  oos: { trades: number; wr: number; lo95: number; randomP: number; from: number; to: number; ev: number } }
 export interface TechDecision {
   direction: "BUY" | "SELL" | "HOLD";
   source: "calibrated" | "agreement";
-  /** calibrated: measured win probability of the chosen side; agreement: weighted evidence agreement % (NOT a win rate) */
+  /** calibrated: the model's MEASURED out-of-sample win rate; agreement: weighted evidence agreement % (NOT a win rate) */
   value: number;
   valueLabel: string;
+  /** binary expiry in candles the decision is for (calibrated only) */
   H: number | null;
+  expiryLabel: string;
   breakEven: number;
   calibrated: CalibratedRead[];
   families: FamilyReading[];
@@ -67,6 +69,7 @@ export function familyReadings(ctx: EvidenceContext | null, v: TechVerdict, dec 
 }
 
 export function decide(inp: {
+  pair: string;                       // platform code, e.g. "EURUSD" — a model is used only on pairs it was trained on
   tf: string;                         // "1m" | "5m" | "15m" | "30m" | "1h" | …
   bars: EvBar[];                      // CLOSED candles, oldest first, t = open time (ms)
   barMs: number;
@@ -74,29 +77,41 @@ export function decide(inp: {
   verdict: TechVerdict;               // unified rule-based verdict (already computed)
   hardGates: string[];                // facts that forbid any trade now (data, news, extreme volatility, cost)
   decimals?: number;
-  preferH?: number;                   // e.g. the bot's binary expiry
+  preferH?: number;                   // e.g. the bot's fixed binary expiry
 }): TechDecision {
+  const MIN_BARS = 400;               // the window the model was validated on (and complete day levels)
   const htf = new Array(inp.bars.length).fill(inp.htfDir);
   const { x, ctx } = evidenceContext(inp.bars, htf, inp.barMs);
   const families = familyReadings(ctx, inp.verdict, inp.decimals ?? 5);
   const calibrated: CalibratedRead[] = [];
-  if (x) for (const c of activeCalibrations(inp.tf)) {
-    const pUp = calibratedProb(c, x);
+  // A calibrated model is used only where it was validated: its own pairs, a
+  // full window, complete prior-day levels.
+  const eligible = !!x && inp.bars.length >= MIN_BARS && ctx?.pdh !== null;
+  if (eligible) for (const c of activeCalibrations(inp.tf)) {
+    if (!c.oos.pairs.includes(inp.pair)) continue;
+    const pUp = calibratedProb(c, x!);
     const dir = pUp >= c.thr ? "BUY" : pUp <= 1 - c.thr ? "SELL" : "HOLD";
     calibrated.push({ H: c.H, pUp, dir, prob: dir === "SELL" ? 1 - pUp : pUp, thr: c.thr,
-      oos: { trades: c.oos.trades, wr: c.oos.wr, lo95: c.oos.lo95, randomP: c.oos.randomP, from: c.oos.from, to: c.oos.to } });
+      oos: { trades: c.oos.trades, wr: c.oos.wr, lo95: c.oos.lo95, randomP: c.oos.randomP, from: c.oos.from, to: c.oos.to, ev: c.oos.ev ?? 0 } });
   }
   const blockers = [...inp.hardGates];
   if (calibrated.length) {
-    const pick = (inp.preferH !== undefined ? calibrated.find(c => c.H === inp.preferH) : undefined)
-      ?? calibrated.slice().sort((a, b) => Math.abs(b.pUp - 0.5) - Math.abs(a.pUp - 0.5))[0];
+    // One deterministic expiry everywhere: the user's fixed expiry if a model
+    // exists for it, else the model with the strongest out-of-sample evidence
+    // (a property of the model, not of this bar — no "best of N" per bar).
+    const byQuality = calibrated.slice().sort((a, b) => b.oos.lo95 - a.oos.lo95);
+    const pick = (inp.preferH !== undefined ? calibrated.find(c => c.H === inp.preferH) : undefined) ?? byQuality[0];
     const direction = blockers.length ? "HOLD" : pick.dir;
-    const value = Math.round(Math.max(pick.pUp, 1 - pick.pUp) * 100);
+    const value = Math.round(pick.oos.wr * 100);
+    const est = Math.round(Math.max(pick.pUp, 1 - pick.pUp) * 100);   // the model's estimate for its stronger side
+    const d = (t: number) => new Date(t).toISOString().slice(0, 10);
     return {
       direction, source: "calibrated", value, H: pick.H, breakEven: BREAK_EVEN, calibrated, families, context: ctx, blockers,
-      valueLabel: `احتمال فوز مُقاس ${value}% لمدة ${pick.H} شمعة (التعادل ${(BREAK_EVEN * 100).toFixed(1)}%) — مُختبر على ${pick.oos.trades} صفقة خارج العينة`,
-      summary: direction === "HOLD" ? (blockers[0] ?? `الاحتمال ${value}% أقل من عتبة الدخول ${(pick.thr * 100).toFixed(0)}%`)
-        : `${direction === "BUY" ? "شراء" : "بيع"} — نموذج مُعايَر على بيانات حقيقية`,
+      expiryLabel: `${pick.H} ${pick.H === 1 ? "شمعة" : "شموع"} (من النموذج المُعايَر${inp.preferH !== undefined && inp.preferH !== pick.H ? `؛ مدتك ${inp.preferH} غير مُعايَرة` : ""})`,
+      valueLabel: `نجاح مُقاس للنموذج ${value}% (الحد الأدنى 95%: ${(pick.oos.lo95 * 100).toFixed(1)}%) على ${pick.oos.trades} صفقة خارج العينة ${d(pick.oos.from)}→${d(pick.oos.to)} | التعادل ${(BREAK_EVEN * 100).toFixed(1)}% | القيمة المتوقعة ${pick.oos.ev >= 0 ? "+" : ""}${(pick.oos.ev * 100).toFixed(1)}% لكل صفقة | تقدير النموذج لهذه الشمعة ${est}%`,
+      summary: direction === "HOLD"
+        ? (blockers[0] ?? `تقدير النموذج لهذه الشمعة ${Math.round(Math.max(pick.pUp, 1 - pick.pUp) * 100)}% أقل من عتبة الدخول ${(pick.thr * 100).toFixed(0)}% — لا دخول`)
+        : `${direction === "BUY" ? "شراء" : "بيع"} لمدة ${pick.H} ${pick.H === 1 ? "شمعة" : "شموع"} — نموذج مُعايَر ومُختبر على بيانات حقيقية`,
     };
   }
   const v = inp.verdict;
@@ -104,6 +119,7 @@ export function decide(inp: {
   return {
     direction, source: "agreement", value: v.agreement, H: null, breakEven: BREAK_EVEN, calibrated, families, context: ctx,
     blockers: [...blockers, ...v.blockers],
+    expiryLabel: "غير مُعايَرة — لا توجد مدة مُختبرة لهذا الفريم بعد",
     valueLabel: `توافق الأدلة ${v.agreement}% — ليست نسبة فوز (النموذج لم يُعايَر بعد على بيانات حقيقية لهذا الفريم)`,
     summary: direction === "HOLD" ? (v.blockers[0] ?? blockers[0] ?? "لا توافق كافٍ") : `${direction === "BUY" ? "شراء" : "بيع"} — قواعد فنية غير مُعايَرة`,
   };

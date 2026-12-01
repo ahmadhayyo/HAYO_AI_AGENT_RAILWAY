@@ -172,15 +172,22 @@ export function evidenceSeries(b: EvBar[], htf: number[]): { X: Float64Array[]; 
 export function dayLevels(b: EvBar[]): { pdh: number[]; pdl: number[]; ash: number[]; asl: number[] } {
   const n = b.length;
   const pdh = new Array(n).fill(NaN), pdl = new Array(n).fill(NaN), ash = new Array(n).fill(NaN), asl = new Array(n).fill(NaN);
-  let curDay = NaN, curH = -Infinity, curL = Infinity, prevH = NaN, prevL = NaN;
-  let aDay = NaN, aH = -Infinity, aL = Infinity;
+  // A level is used only when the window saw the WHOLE period that defines it —
+  // a window that starts mid-day would otherwise report a partial "yesterday"
+  // (and live windows of different lengths would disagree with training).
+  let curDay = NaN, curH = -Infinity, curL = Infinity, prevH = NaN, prevL = NaN, curFull = false, prevFull = false;
+  let aDay = NaN, aH = -Infinity, aL = Infinity, aFull = false;
   for (let i = 0; i < n; i++) {
     const d = fxDay(b[i].t);
-    if (d !== curDay) { if (!isNaN(curDay)) { prevH = curH; prevL = curL; } curDay = d; curH = -Infinity; curL = Infinity; }
-    pdh[i] = prevH; pdl[i] = prevL;
+    if (d !== curDay) {
+      if (!isNaN(curDay)) { prevH = curH; prevL = curL; prevFull = curFull; }
+      curFull = !isNaN(curDay);                     // we saw this day begin (not the window's first bar)
+      curDay = d; curH = -Infinity; curL = Infinity;
+    }
+    pdh[i] = prevFull ? prevH : NaN; pdl[i] = prevFull ? prevL : NaN;
     const utcDay = Math.floor(b[i].t / 86_400_000), hr = new Date(b[i].t).getUTCHours();
-    if (utcDay !== aDay) { aDay = utcDay; aH = -Infinity; aL = Infinity; }
-    if (hr >= 7 && isFinite(aH)) { ash[i] = aH; asl[i] = aL; }        // range complete → a level
+    if (utcDay !== aDay) { aFull = !isNaN(aDay) && hr === 0; aDay = utcDay; aH = -Infinity; aL = Infinity; }
+    if (hr >= 7 && aFull && isFinite(aH)) { ash[i] = aH; asl[i] = aL; }   // complete Asian range → a level
     curH = Math.max(curH, b[i].high); curL = Math.min(curL, b[i].low);
     if (hr < 7) { aH = Math.max(aH, b[i].high); aL = Math.min(aL, b[i].low); }
   }

@@ -21,6 +21,8 @@ export type CalibTf = typeof CALIB_TFS[number];
 export const CALIB_HORIZONS = [1, 2, 3, 5] as const;
 export const BREAK_EVEN = 1 / (1 + Number(process.env.HAYO_BINARY_PAYOUT ?? 0.83));
 const MIN_TRADES = 300;
+/** An activation expires: markets change; re-run /calibrate_tech to renew it. */
+export const CALIB_MAX_AGE_MS = 30 * 86_400_000;
 const TF_MS: Record<string, number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000 };
 const HTF_OF: Record<string, string> = { "1m": "15m", "5m": "1h", "15m": "4h", "30m": "4h", "1h": "1d" };
 const HTF_MS: Record<string, number> = { "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
@@ -28,8 +30,10 @@ const DAYS: Record<string, number> = { "1m": 7, "5m": 30, "15m": 90, "30m": 150,
 
 export interface TechCalib {
   tf: string; H: number; active: boolean; thr: number; model: LogitModel; at: number;
+  /** how many times this TF×H cell has been calibrated (multiple-testing correction) */
+  attempts: number;
   oos: { trades: number; win: number; loss: number; wr: number; lo95: number; randomP: number; brier: number; brierBase: number;
-    from: number; to: number; pairs: string[] };
+    from: number; to: number; pairs: string[]; ev: number };
   reasons: string[];                    // why it is (not) active
 }
 
@@ -44,17 +48,26 @@ export function wilsonLo(win: number, n: number): number {
 const cache = new Map<string, TechCalib | null>();
 let loadedAt = 0;
 const key = (tf: string, H: number) => `techCalib:${tf}:h${H}`;
+let loading: Promise<void> | null = null;
 export async function refreshCalibrations(force = false): Promise<void> {
   if (!force && Date.now() - loadedAt < 10 * 60_000) return;
-  loadedAt = Date.now();
-  for (const tf of CALIB_TFS) for (const H of CALIB_HORIZONS) {
-    try { cache.set(key(tf, H), (await loadBotSetting<TechCalib>(key(tf, H))) ?? null); } catch { /* keep */ }
-  }
+  if (loading) return loading;                       // concurrent callers share one load
+  loading = (async () => {
+    let ok = 0;
+    for (const tf of CALIB_TFS) for (const H of CALIB_HORIZONS) {
+      try { cache.set(key(tf, H), (await loadBotSetting<TechCalib>(key(tf, H))) ?? null); ok++; } catch { /* keep the old entry */ }
+    }
+    if (ok) loadedAt = Date.now();                   // a failed load is retried on the next call
+  })().finally(() => { loading = null; });
+  return loading;
 }
-/** Active calibrations for a timeframe (sync; call refreshCalibrations() beforehand). */
+/** Active, unexpired calibrations for a timeframe (sync; call refreshCalibrations() beforehand). */
 export function activeCalibrations(tf: string): TechCalib[] {
   const out: TechCalib[] = [];
-  for (const H of CALIB_HORIZONS) { const c = cache.get(key(tf, H)); if (c?.active) out.push(c); }
+  for (const H of CALIB_HORIZONS) {
+    const c = cache.get(key(tf, H));
+    if (c?.active && Date.now() - c.at < CALIB_MAX_AGE_MS) out.push(c);
+  }
   return out;
 }
 export function storedCalibration(tf: string, H: number): TechCalib | null { return cache.get(key(tf, H)) ?? null; }
@@ -104,17 +117,21 @@ export async function runCalibration(opts: {
   if (data.length < 3) throw new Error("بيانات تاريخية غير كافية (أقل من 3 أزواج صالحة)");
   await opts.onProgress?.("⏳ تدريب النموذج المجمّع (70% الأولى من كل زوج)…");
   const up = (d: PairData, i: number) => d.bars[i + H].close > d.bars[i + 1].open;
-  // chronological split per pair, H-bar embargo
+  // ONE chronological cut for all pairs (70% of the pooled timeline), then an
+  // embargo of H bars — so no pair's training labels overlap another pair's
+  // test period (correlated pairs would otherwise leak the future).
+  const allT = data.flatMap(d => d.ok.map(i => d.bars[i].t)).sort((a, b) => a - b);
+  const cutT = allT[Math.floor(allT.length * 0.7)];
   const train: { x: Float64Array; y: number }[] = [];
   const tests: { d: PairData; idx: number[] }[] = [];
   let tFrom = Infinity, tTo = 0;
   for (const d of data) {
-    const cut = Math.floor(d.ok.length * 0.7), last = d.ok[cut - 1];
-    for (const i of d.ok.slice(0, cut)) train.push({ x: d.X[i], y: up(d, i) ? 1 : 0 });
-    const idx = d.ok.slice(cut).filter(i => i > last + H);
+    for (const i of d.ok) if (d.bars[i + H].t < cutT) train.push({ x: d.X[i], y: up(d, i) ? 1 : 0 });
+    const idx = d.ok.filter(i => d.bars[i].t >= cutT + (H + 1) * ms);
     tests.push({ d, idx });
     if (idx.length) { tFrom = Math.min(tFrom, d.bars[idx[0]].t); tTo = Math.max(tTo, d.bars[idx[idx.length - 1]].t); }
   }
+  if (train.length < 1000) throw new Error("بيانات التدريب غير كافية");
   const model = fitLogit(train.map(r => r.x), train.map(r => r.y), 1.0, 500, 0.2);
   // threshold chosen on TRAIN only: best expected value per trade with ≥ 5% of bars traded
   const payout = 1 / BREAK_EVEN - 1;
@@ -147,14 +164,20 @@ export async function runCalibration(opts: {
   }
   const trades = win + loss, wr = trades ? win / trades : 0, lo95 = wilsonLo(win, trades);
   const rp = randomP(moves, win);
+  // Multiple-testing correction: every re-run of the same cell is another try
+  // at a lucky result, so the random-direction p must clear 0.05 / attempts.
+  const prev = opts.save !== false ? await loadBotSetting<TechCalib>(key(tf, H)).catch(() => null) : null;
+  const attempts = (prev?.attempts ?? 0) + 1;
+  const alpha = 0.05 / attempts;
+  const ev = wr * payout - (1 - wr);                 // expected stakes per trade at the measured win rate
   const reasons: string[] = [];
   if (trades < MIN_TRADES) reasons.push(`صفقات خارج العينة ${trades} < ${MIN_TRADES}`);
   if (lo95 <= BREAK_EVEN) reasons.push(`الحد الأدنى للثقة ${(lo95 * 100).toFixed(1)}% ≤ التعادل ${(BREAK_EVEN * 100).toFixed(1)}%`);
-  if (rp >= 0.05) reasons.push(`لا يختلف عن العشوائي (p=${rp.toFixed(3)})`);
+  if (rp >= alpha) reasons.push(`لا يختلف بما يكفي عن العشوائي (p=${rp.toFixed(3)} ≥ ${alpha.toFixed(3)} بعد تصحيح ${attempts} محاولة)`);
   if (!(brier / nb < base / nb)) reasons.push("Brier ليس أفضل من الأساس");
   const calib: TechCalib = {
-    tf, H, active: reasons.length === 0, thr, model, at: Date.now(),
-    oos: { trades, win, loss, wr, lo95, randomP: rp, brier: brier / nb, brierBase: base / nb, from: tFrom, to: tTo, pairs: data.map(d => d.code) },
+    tf, H, active: reasons.length === 0, thr, model, at: Date.now(), attempts,
+    oos: { trades, win, loss, wr, lo95, randomP: rp, brier: brier / nb, brierBase: base / nb, from: tFrom, to: tTo, pairs: data.map(d => d.code), ev },
     reasons,
   };
   if (opts.save !== false) { await saveBotSetting(key(tf, H), calib); cache.set(key(tf, H), calib); }
@@ -170,8 +193,9 @@ export function calibReport(c: TechCalib): string {
     `🎯 <b>معايرة نموذج الأدلة — ${c.tf} — مدة ${c.H} شمعة</b>`,
     `أزواج: ${c.oos.pairs.join("، ")}`,
     `خارج العينة (${d(c.oos.from)} → ${d(c.oos.to)}): ${c.oos.trades} صفقة، فوز ${(c.oos.wr * 100).toFixed(1)}% (الحد الأدنى 95%: ${(c.oos.lo95 * 100).toFixed(1)}%) | التعادل ${(BREAK_EVEN * 100).toFixed(1)}%`,
-    `مقابل اتجاه عشوائي: p=${c.oos.randomP.toFixed(3)} | Brier ${c.oos.brier.toFixed(4)} مقابل ${c.oos.brierBase.toFixed(4)}`,
+    `مقابل اتجاه عشوائي: p=${c.oos.randomP.toFixed(3)} (المحاولة رقم ${c.attempts}) | Brier ${c.oos.brier.toFixed(4)} مقابل ${c.oos.brierBase.toFixed(4)}`,
+    c.oos.trades ? `القيمة المتوقعة لكل صفقة: ${c.oos.ev >= 0 ? "+" : ""}${(c.oos.ev * 100).toFixed(1)}% من المبلغ المستثمر` : `القيمة المتوقعة: — (لا صفقات)`,
     `عتبة التداول (من التدريب فقط): ${(c.thr * 100).toFixed(0)}%`,
-    c.active ? `✅ <b>مُفعَّل</b> — يُستخدم في القرار ويُعرض كاحتمال فوز مُقاس.` : `⛔ <b>غير مُفعَّل</b>: ${c.reasons.join("؛ ")}`,
+    c.active ? `✅ <b>مُفعَّل لمدة 30 يوماً</b> — يُستخدم في القرار ويُعرض بنتيجته المقاسة. أعد المعايرة شهرياً.` : `⛔ <b>غير مُفعَّل</b>: ${c.reasons.join("؛ ")}`,
   ].join("\n");
 }

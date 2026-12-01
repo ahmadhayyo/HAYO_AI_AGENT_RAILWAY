@@ -20,7 +20,7 @@ import { decideSignal, trapAgreement, TRAP_POLICY, WEIGHTS_MIN_GRADE, minGradeFo
 import { runRecentBacktest, winRate, netStakes, margin95, type BacktestResult } from "../hayo/recent-backtest";
 import { runTechBacktest, techBacktestReport, TECH_DEFAULT_DAYS } from "../hayo/tech-backtest";
 import { decide, type TechDecision } from "../hayo/tech-decision";
-import { refreshCalibrations, runCalibration, calibReport, storedCalibration, CALIB_TFS, CALIB_HORIZONS } from "../hayo/tech-calib";
+import { refreshCalibrations, runCalibration, calibReport, storedCalibration, activeCalibrations, CALIB_TFS, CALIB_HORIZONS } from "../hayo/tech-calib";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
 import { loadBotSetting, saveBotSetting } from "../hayo/db";
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "../hayo/meta-model";
@@ -1007,7 +1007,7 @@ export function computeRecommendation(
   d: Awaited<ReturnType<typeof fetchMarket>>,
   aiResults: any[],
   news: NewsEvent[] = [],
-  opts: { minAgreement?: number } = {},
+  opts: { minAgreement?: number; tf?: string } = {},
 ): Recommendation {
   // ONE technical decision for the bot and the web page (hayo/tech-verdict.ts):
   // regime-weighted strategy families, filters as real gates, trend + HTF.
@@ -1030,13 +1030,15 @@ export function computeRecommendation(
       const gaps = cs.slice(-20).map((c: any, i: number, a: any[]) => (i ? (c.time - a[i - 1].time) * 1000 : Infinity)).filter(isFinite).sort((a: number, b: number) => a - b);
       const barMs = gaps[Math.floor(gaps.length / 2)] || 60_000;
       const tfOf: Record<number, string> = { 60_000: "1m", 300_000: "5m", 900_000: "15m", 1_800_000: "30m", 3_600_000: "1h", 14_400_000: "4h", 86_400_000: "1d" };
+      const tfMsOf: Record<string, number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
       const hard: string[] = [];
       if (vin.poorData) hard.push(`بيانات السوق غير صالحة (${vin.poorData})`);
       if (vin.newsDanger) hard.push(`خبر عالي التأثير: ${vin.newsDanger}`);
       const vol = (d.filters as any[]).find(f => f.id === "volatility_filter");
       if (vol && !vol.passed) hard.push("تقلب مفرط");
+      const tfKnown = opts.tf && tfMsOf[opts.tf] ? opts.tf : tfOf[barMs] ?? "";
       decision = decide({
-        tf: tfOf[barMs] ?? "", barMs, htfDir: vin.htfDir ?? 0, verdict: tech, hardGates: hard, decimals: PAIRS[pair]?.decimals,
+        pair, tf: tfKnown, barMs: tfMsOf[tfKnown] ?? barMs, htfDir: vin.htfDir ?? 0, verdict: tech, hardGates: hard, decimals: PAIRS[pair]?.decimals,
         bars: cs.map((c: any) => ({ t: c.time * 1000, open: c.open, high: c.high, low: c.low, close: c.close })),
         preferH: ((d as any).binary?.expiry as number | undefined) || undefined,
       });
@@ -1064,7 +1066,8 @@ export function computeRecommendation(
     reasons.push(ai.label === "SPLIT"
       ? "تعادل في الأصوات — لا توافق كافٍ"
       : `القرار الأكثر توافقاً: ${ai.label === "BUY" ? "شراء" : ai.label === "SELL" ? "بيع" : "انتظار"} (${ai.votes}/${ai.answered})`);
-    if (dir !== "HOLD") blockers.push(...aiDecisionGates(tech, dir, vin));
+    if (calibrated) blockers.push(...decision!.blockers);   // hard gates only; the model already decided
+    else if (dir !== "HOLD") blockers.push(...aiDecisionGates(tech, dir, vin));
     // Quorum: "the answer most models agree on" needs at least 2 models answering.
     if (ai.answered < MIN_AI_ANSWERS) {
       blockers.push(`استجاب ${ai.answered} من ${aiResults.length} نماذج AI فقط — القرار التوافقي يحتاج ${MIN_AI_ANSWERS} نماذج على الأقل (تحقق من مفاتيح/رصيد النماذج)`);
@@ -1131,7 +1134,10 @@ export function computeRecommendation(
     else if (votes.length) { expiry = votes[Math.floor((votes.length - 1) / 2)]; expiryFrom = "AI"; }
     else { const adx = d.ADX?.adx ?? 20; expiry = adx >= 30 ? 10 : adx >= 25 ? 7 : adx >= 20 ? 5 : 3; expiryFrom = "ADX"; }
   }
-  if (calibrated && binary && dir !== "HOLD" && decision!.H) { expiry = decision!.H; expiryFrom = "fixed"; }
+  if (calibrated && binary && dir !== "HOLD" && decision!.H) {
+    if (binary.expiry > 0 && binary.expiry !== decision!.H) reasons.push(`المدة ${decision!.H} شمعة من النموذج المُعايَر (مدتك المضبوطة ${binary.expiry} غير مُعايَرة)`);
+    expiry = decision!.H; expiryFrom = "fixed";
+  }
   return { decision, dir, conf, entry, sl, tp, rr, levelsFrom, reasons, blockers, costPct, expiry, expiryFrom, tech };
 }
 
@@ -1677,24 +1683,29 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
               const pre = technicalVerdict({ strategies: (fusionData as any).strategies, filters: (fusionData as any).filters, adx: (fusionData as any).ADX ?? null, minAgreement: autoConfig.minConsensus });
               const stratKey = `${key}:tech`;
               const candleTime = Number(bars[bars.length - 1]?.time) * 1000;
-              if (!pre.evidence.length && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
+              // With a calibrated model active for this TF and pair, IT decides — the
+              // rule-based pre-check must not hide its signals.
+              const calibratedHere = activeCalibrations(tf).some(c => c.oos.pairs.includes(pair));
+              if ((calibratedHere || !pre.evidence.length) && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
                 fusionSignalSeenAt.set(stratKey, candleTime);
                 const [news, htfBias] = await Promise.all([fetchEconomicNews(pair), computeHtfBias(pair, tf)]);
                 const td: any = { ...fusionData, htfBias, binary: { expiry: autoConfig.binaryExpiry, tfMin } };
-                const rec = computeRecommendation(pair, td, [], news, { minAgreement: autoConfig.minConsensus });
+                const rec = computeRecommendation(pair, td, [], news, { minAgreement: autoConfig.minConsensus, tf });
                 if (rec.dir === "HOLD") {
-                  summary.lines.push(`⛔ ${label}: فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}% — ${rec.blockers[0] ?? "انتظار"}`);
+                  summary.lines.push(`⛔ ${label}: ${rec.decision?.source === "calibrated" ? "النموذج المُعايَر" : `فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}%`} — ${rec.blockers[0] ?? rec.decision?.summary ?? "انتظار"}`);
                 } else {
-                  const t = rec.tech!, n = rec.expiry ?? 5, isBuy = rec.dir === "BUY";
+                  const t = rec.tech!, n = rec.expiry ?? 5, isBuy = rec.dir === "BUY", dec = rec.decision;
                   await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-tech", undefined,
-                    `TECH;agree:${t.agreement};n:${t.agreeing}/${t.agreeing + t.opposing};regime:${t.regime}`);
+                    `TECH;src:${dec?.source ?? "agreement"};agree:${t.agreement};n:${t.agreeing}/${t.agreeing + t.opposing};regime:${t.regime}${dec?.source === "calibrated" ? `;H:${dec.H}` : ""}`);
                   await sendHtmlSafe(bot, ownerChatId, [
                     `📊 <b>التحليل الفني — إشارة تلقائية</b>`,
                     `💱 ${PAIRS[pair].label} | ⏱ ${TIMEFRAMES[tf].label}`,
                     isBuy ? `🟢 <b>شراء (CALL)</b>` : `🔴 <b>بيع (PUT)</b>`,
-                    `🎯 تطابق <b>${t.agreement}%</b> — ${t.agreeing} استراتيجية مع، ${t.opposing} ضد`,
-                    ...t.reasons.filter(r => !r.startsWith("الاستراتيجيات")).map(r => `• ${r}`),
-                    `✅ الفلاتر: التقلب، الجلسة، RSI، الاتجاه — اجتازت`,
+                    dec?.source === "calibrated"
+                      ? `🎯 ${dec.valueLabel}`
+                      : `🎯 توافق الأدلة <b>${t.agreement}%</b> (ليست نسبة فوز — غير مُعايَر) — ${t.agreeing} استراتيجية مع، ${t.opposing} ضد`,
+                    ...(dec?.families ?? []).slice(0, 4).map(f => `${f.lean > 0 ? "🟢" : f.lean < 0 ? "🔴" : "⚪"} ${f.name}: ${f.text}`),
+                    dec?.source === "calibrated" ? `✅ لا موانع قاطعة (بيانات، أخبار، تقلب مفرط)` : `✅ الفلاتر: التقلب، الجلسة، RSI، الاتجاه — اجتازت`,
                     `▶️ ادخل الآن — المدة: <b>${n} ${n === 1 ? "شمعة" : "شموع"}</b> (${n * tfMin} د)`,
                   ].join("\n"));
                   binaryBusyUntil.set(stratKey, Date.now() + n * tfMin * 60_000);
@@ -1820,7 +1831,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           let msg: string;
           if (useAI) {
             const aiResults = await runAI(pair, tf, d, news, chart, htfBias);
-            rec = computeRecommendation(pair, d, aiResults, news, { minAgreement: minConsensus });
+            rec = computeRecommendation(pair, d, aiResults, news, { minAgreement: minConsensus, tf });
             const ai = aiConsensus(aiResults);
             if (rec.dir === "HOLD" || ai.avgConf < minAIConfidence) {
               summary.lines.push(`🤖 ${label}: فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}% لكن قرار AI ${rec.dir === "BUY" ? "شراء" : rec.dir === "SELL" ? "بيع" : "انتظار"} (ثقة ${ai.avgConf}%)${rec.blockers.length ? " — " + rec.blockers[0] : ""}`);
@@ -1829,7 +1840,7 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, autoConfig.binary ? "tg-bin" : "tg-auto");
             msg = buildAIMsg(pair, tf, d, aiResults, true, news, htfBias, await journalStatsLine(autoConfig.binary));
           } else {
-            rec = computeRecommendation(pair, d, [], news, { minAgreement: minConsensus });
+            rec = computeRecommendation(pair, d, [], news, { minAgreement: minConsensus, tf });
             if (rec.dir === "HOLD") {
               summary.lines.push(`⛔ ${label}: ${rec.blockers[0] || "القرار الفني النهائي انتظار"}`);
               continue;
@@ -1845,7 +1856,9 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           console.log(`[AutoScan] 🚨 Signal: ${key} ${rec.dir} (tech ${rec.tech?.agreement ?? 0}%)`);
           await sendCompactSignal(bot, ownerChatId, {
             title: `📈 إشارة تلقائية${useAI ? " — AI" : " — فني"}`, pair, tf, dir: rec.dir as "BUY" | "SELL",
-            entry: rec.entry, fmt: d.fmt, strengthPct: rec.conf, at: typeof (d as any).liveAt === "number" ? (d as any).liveAt : Date.now(),
+            entry: rec.entry, fmt: d.fmt, strengthPct: rec.conf,
+            strengthNote: rec.decision?.source === "calibrated" ? "(نجاح مُقاس للنموذج)" : useAI ? "(اقتناع AI — ليست نسبة فوز)" : "(توافق الأدلة — ليست نسبة فوز)",
+            at: typeof (d as any).liveAt === "number" ? (d as any).liveAt : Date.now(),
             forex: { sl: rec.sl },
           }, msg, chart, `📸 ${PAIRS[pair].label} | ${tf} — الشارت الحي${useAI ? " الذي قرأته نماذج AI" : ""}`);
         } catch (err: any) {

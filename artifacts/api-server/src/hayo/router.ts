@@ -4240,7 +4240,7 @@ ${scanSummary}
 
         // Fetch OHLCV + Economic News + Higher-TF in parallel
         const [tdRes, newsRes, htfRes] = await Promise.allSettled([
-          fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${input.timeframe}&outputsize=250&apikey=__API_KEY__`),
+          fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${input.timeframe}&outputsize=${input.timeframe === "1min" ? 900 : 450}&apikey=__API_KEY__`),
           fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.json",
             { signal: AbortSignal.timeout(8000) }).then(r => r.json()).catch(() => []),
           fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htfInterval}&outputsize=60&apikey=__API_KEY__`).catch(() => null),
@@ -4479,7 +4479,7 @@ ${scanSummary}
           if (volFilter && !volFilter.passed) hardGates.push("تقلب مفرط");
           for (const g of technicalVerdict.gates) if (g.startsWith("تكلفة السبريد")) hardGates.push(g);
           decision = decide({
-            tf: tfShort[input.timeframe] ?? input.timeframe, bars: evBars, barMs: tfMsMap[input.timeframe] ?? 900_000,
+            pair: input.pair, tf: tfShort[input.timeframe] ?? input.timeframe, bars: evBars, barMs: tfMsMap[input.timeframe] ?? 900_000,
             htfDir: htf.bias === "BUY" ? 1 : htf.bias === "SELL" ? -1 : 0,
             verdict: v0!, hardGates, decimals,
           });
