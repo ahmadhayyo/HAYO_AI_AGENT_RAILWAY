@@ -13,6 +13,7 @@ import { fetchOhlcFallback, dropFormingCandle, assessData, fetchRealtimePrice } 
 import { weightedVerdict, WEIGHT_MODELS, type WeightedVerdict } from "../hayo/weights-model";
 import { lastBarBoxOrTrap, lastBarTrap } from "../hayo/liquidity-trap";
 import { lastBarTmaSrSignal, type TmaSrBar } from "../hayo/tma-sr-strategy";
+import { lastBarRsi5Signal, RSI5_HTF, type Rsi5Bar } from "../hayo/rsi5-otc";
 import { decideSignal, trapAgreement, TRAP_POLICY, WEIGHTS_MIN_GRADE, minGradeFor, setFastGradeOverride, type MinGrade } from "../hayo/signal-policy";
 import { runRecentBacktest, winRate, netStakes, margin95, type BacktestResult } from "../hayo/recent-backtest";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
@@ -63,10 +64,10 @@ const TIMEFRAMES: Record<string, TfConfig> = {
   "1m":  { interval: "1min",  outputsize: 900, label: "1 دقيقة"  }, // MTF TMA/SR history + liquidity-trap warm-up
   "5m":  { interval: "5min",  outputsize: 450, label: "5 دقائق"  },
   "15m": { interval: "15min", outputsize: 300, label: "15 دقيقة" },
-  "30m": { interval: "30min", outputsize: 250, label: "30 دقيقة" },
-  "1h":  { interval: "1h",    outputsize: 250, label: "ساعة"     },
-  "4h":  { interval: "4h",    outputsize: 250, label: "4 ساعات"  },
-  "1d":  { interval: "1day",  outputsize: 250, label: "يومي"     },
+  "30m": { interval: "30min", outputsize: 450, label: "30 دقيقة" }, // 5RSI: 200-bar band + warm-up
+  "1h":  { interval: "1h",    outputsize: 450, label: "ساعة"     },
+  "4h":  { interval: "4h",    outputsize: 450, label: "4 ساعات"  },
+  "1d":  { interval: "1day",  outputsize: 450, label: "يومي"     },
 };
 
 // ─── Auto-Signal Config ───────────────────────────────────────────────
@@ -83,6 +84,8 @@ interface AutoConfig {
   binaryUseWeights: boolean;   // optionally add the legacy weighting strategy to the two indicator engines
   binaryUseTmaSr: boolean;     // Engine 1 (TMA + S/R). Off: 50.5% on 1,706 live signals regraded at expiry
   binaryUseBox: boolean;       // breaker-box entries. Off: 39–50%; only its liquidity-trap reversal has an edge
+  binaryUseRsi5: boolean;      // main engine: the owner's 5RSI OTC indicator (1 candle + martingale G1/G2)
+  binaryUseTrap: boolean;      // liquidity-trap reversal (optional since 5RSI became the main engine)
 }
 
 const defaultAutoConfig: AutoConfig = {
@@ -98,6 +101,8 @@ const defaultAutoConfig: AutoConfig = {
   binaryUseWeights: false,
   binaryUseTmaSr: false,
   binaryUseBox: false,
+  binaryUseRsi5: true,
+  binaryUseTrap: false,
 };
 /**
  * Liquidity-trap session gate (UTC hours), 1m/5m only. Replay of 14 FX/metal
@@ -129,6 +134,7 @@ const TF_MINUTES: Record<string, number> = { "1m": 1, "5m": 5, "15m": 15, "30m":
 
 let autoConfig: AutoConfig = { ...defaultAutoConfig };
 let autoScanTimer: NodeJS.Timeout | null = null;
+let autoScanAlignTimer: NodeJS.Timeout | null = null;
 
 const SIGNAL_COOLDOWN_MS = 4 * 60 * 60 * 1000;
 
@@ -270,7 +276,8 @@ function autoMenuKeyboard(): TelegramBot.InlineKeyboardMarkup {
           { text: `${c.binaryExpiry===7?"✅ ":""}7`, callback_data: "auto:exp:7" },
           { text: `${c.binaryExpiry===10?"✅ ":""}10 شموع`, callback_data: "auto:exp:10" },
         ],
-        [{ text: "📡 المحرك الأساسي: 🪤 فخ السيولة (دائماً مفعّل)", callback_data: "auto:noop" }],
+        [{ text: `${c.binaryUseRsi5 ? "✅" : "⬜"} 🎯 المحرك الأساسي: 5RSI OTC (شمعة + مضاعفتان)`, callback_data: "auto:binrsi5:toggle" }],
+        [{ text: `${c.binaryUseTrap ? "✅ فخ السيولة مفعّل" : "➕ تفعيل فخ السيولة"}`, callback_data: "auto:bintrap:toggle" }],
         [{ text: `${c.binaryUseTmaSr ? "✅ TMA/SR مفعّل" : "➕ تفعيل TMA/SR (50% — غير مُوصى)"}`, callback_data: "auto:bintmasr:toggle" }],
         [{ text: `${c.binaryUseBox ? "✅ الصناديق مفعّلة" : "➕ تفعيل الصناديق (≤50% — غير مُوصى)"}`, callback_data: "auto:binbox:toggle" }],
         [{ text: `${c.binaryUseWeights ? "✅ الأوزان مضافة" : "➕ إضافة نظام الأوزان"}`, callback_data: "auto:binweights:toggle" }],
@@ -1280,7 +1287,7 @@ async function ownerUserId(): Promise<number | null> {
 
 const journalDedup = new Map<string, number>();
 async function journalRecommendation(pair: string, interval: string, rec: Recommendation, source: string, convergenceProfile?: string, extraNote?: string): Promise<number | null> {
-  const isBinary = source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-conv-bin" || source === "tg-conv-shadow";
+  const isBinary = source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-rsi5" || source === "tg-conv-bin" || source === "tg-conv-shadow";
   if (rec.dir === "HOLD" || !isFinite(rec.entry) || (!isBinary && !isFinite(rec.sl))) return null;
   const key = `${pair}|${interval}|${rec.dir}|${source}`;
   const dedupMs = isBinary ? 60 * 1000 : 30 * 60 * 1000;
@@ -1467,7 +1474,9 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
   try {
     const { pairs, timeframes, minConsensus, minAIConfidence, useAI } = autoConfig;
     console.log(`[AutoScan] Scanning ${pairs.length} pairs × ${timeframes.length} TFs (${useAI ? "AI" : "technical"})`);
-    for (const pair of pairs) {
+    // Binary mode scans pairs in parallel (6 at a time) so every pair and
+    // timeframe fits inside one 1-minute pass; forex keeps the paced sequence.
+    const scanPair = async (pair: string) => {
       for (const tf of timeframes) {
         if (!TIMEFRAMES[tf] || !PAIRS[pair]) continue;
         const key = `${pair}:${tf}`;
@@ -1491,12 +1500,55 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
             const fusionData = await fetchMarket(pair, TIMEFRAMES[tf]);
             summary.checked++;
             const bars = Array.isArray(fusionData.candles) ? fusionData.candles : [];
-            if (!(fusionData as any).poorData && bars.length >= 150) {
+            // 🎯 Main engine: the owner's 5RSI OTC indicator (causal port). Like the
+            // indicator's pre-alert, it reads the FORMING candle in its last seconds
+            // (the live price as its close — RSI and its bands use closes only) and
+            // tells the owner to enter on the NEXT candle for 1 candle. The journal
+            // grades that next candle like the indicator (direct / G1 / G2).
+            const tfMs = tfMin * 60_000;
+            const lastClosedMs = Number(bars[bars.length - 1]?.time) * 1000;
+            const formingMs = Math.floor(Date.now() / tfMs) * tfMs;
+            const closesInMs = formingMs + tfMs - Date.now();
+            const live = fusionData as any;
+            const livePx = Number(live.livePrice);
+            if (autoConfig.binaryUseRsi5 && !live.poorData && bars.length >= 230 && livePx > 0
+                && Date.now() - Number(live.liveAt) < 15_000
+                && lastClosedMs + tfMs === formingMs && closesInMs <= 20_000) {
+              const asRsiBars = (d: any): Rsi5Bar[] => (d?.candles || []).map((c: any) => ({
+                open: c.open, high: c.high, low: c.low, close: c.close, time: Number(c.time) * 1000,
+              }));
+              const prevClose = Number(bars[bars.length - 1].close);
+              const chartBars = [...asRsiBars(fusionData), {
+                open: prevClose, high: Math.max(prevClose, livePx), low: Math.min(prevClose, livePx), close: livePx, time: formingMs,
+              }];
+              const htfKey = RSI5_HTF[tf];
+              const htfData: any = htfKey && TIMEFRAMES[htfKey] ? await fetchMarket(pair, TIMEFRAMES[htfKey]).catch(() => null) : null;
+              const ev = lastBarRsi5Signal(chartBars, htfData && !htfData.poorData ? asRsiBars(htfData) : null);
+              const stratKey = `${key}:rsi5`;
+              if (ev && fusionSignalSeenAt.get(stratKey) !== formingMs) {
+                fusionSignalSeenAt.set(stratKey, formingMs);
+                const rec: any = { dir: ev.dir, entry: livePx, sl: livePx, tp: livePx, conf: ev.votes * 20, expiry: 1 };
+                await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-rsi5", undefined,
+                  `5RSI;votes:${ev.votes};rsi:${ev.engines.join("+")}`);
+                // Plain alert only: pair, timeframe, direction, 1-candle expiry.
+                const isBuy = ev.dir === "BUY";
+                await sendHtmlSafe(bot, ownerChatId, [
+                  `🎯 <b>5RSI OTC</b>`,
+                  `💱 ${PAIRS[pair].label} | ⏱ ${TIMEFRAMES[tf].label}`,
+                  isBuy ? `🟢 <b>شراء (CALL)</b>` : `🔴 <b>بيع (PUT)</b>`,
+                  `⏭ <b>NEXT CANDLE</b> — ادخل مع بداية الشمعة التالية`,
+                  `⌛ المدة: شمعة واحدة (${tfMin} د)`,
+                ].join("\n"));
+                summary.sent++;
+                summary.lines.push(`🚨 ${label}: 5RSI — ${ev.dir === "BUY" ? "شراء" : "بيع"} (${ev.votes}/5) — أُرسلت`);
+              }
+            }
+            if (!(fusionData as any).poorData && bars.length >= 150 && (autoConfig.binaryUseTrap || autoConfig.binaryUseBox)) {
               const event = lastBarBoxOrTrap(bars, { useHz: true, point: Math.pow(10, -PAIRS[pair].decimals) });
               const sigHourUtc = new Date(Number(bars[bars.length - 1]?.time) * 1000).getUTCHours();
               const offSession = event?.kind === "trap" && TRAP_SESSION_TFS.has(tf) && TRAP_SKIP_UTC_HOURS.has(sigHourUtc);
               if (offSession) summary.lines.push(`🌙 ${label}: فخ السيولة خارج الجلسة (${sigHourUtc}:00 UTC) — لم تُرسل`);
-              if (event && !offSession && (event.kind === "trap" || autoConfig.binaryUseBox)) {
+              if (event && !offSession && (event.kind === "trap" ? autoConfig.binaryUseTrap : autoConfig.binaryUseBox)) {
                 const stratKey = `${key}:fusion-${event.kind}`;
                 const candleTime = Number(bars[bars.length - 1]?.time) * 1000;
                 if (candleTime > 0 && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
@@ -1640,7 +1692,12 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           console.error(`[AutoScan] ${key} error:`, err.message);
         }
       }
-    }
+    };
+    const queue = [...pairs];
+    const workers = Array.from({ length: autoConfig.binary ? Math.min(6, queue.length) : 1 }, async () => {
+      for (let p = queue.shift(); p !== undefined; p = queue.shift()) await scanPair(p);
+    });
+    await Promise.all(workers);
   } finally {
     if (manual) autoManualRunning = false; else autoScanRunning = false;
   }
@@ -1652,10 +1709,28 @@ function restartAutoScanner(bot: TelegramBot, ownerChatId: number, lastSignalTim
     clearInterval(autoScanTimer);
     autoScanTimer = null;
   }
+  if (autoScanAlignTimer) {
+    clearTimeout(autoScanAlignTimer);
+    autoScanAlignTimer = null;
+  }
   if (!autoConfig.enabled) return;
   const interval = autoConfig.binary ? 1 : autoConfig.intervalMinutes;
   const ms = interval * 60 * 1000;
   console.log(`[AutoScan] Started — interval ${interval}min, pairs: ${autoConfig.pairs.join(",")}, TFs: ${autoConfig.timeframes.join(",")}`);
+  if (autoConfig.binary) {
+    // Binary scans are minute-aligned. With 5RSI: 8 s BEFORE each minute closes,
+    // so its NEXT CANDLE alert lands before the entry candle opens. Otherwise
+    // 3 s after a minute opens, so closed-candle signals reach its start.
+    const offset = autoConfig.binaryUseRsi5 ? -8_000 : 3_000;
+    let delay = 60_000 - (Date.now() % 60_000) + offset;
+    if (delay < 1_000) delay += 60_000;
+    autoScanAlignTimer = setTimeout(() => {
+      autoScanAlignTimer = null;
+      runAutoScan(bot, ownerChatId, lastSignalTimeLocal);
+      autoScanTimer = setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal), ms);
+    }, delay);
+    return;
+  }
   // Run once immediately
   setTimeout(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal), 2000);
   autoScanTimer = setInterval(() => runAutoScan(bot, ownerChatId, lastSignalTimeLocal), ms);
@@ -2999,6 +3074,15 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
     }
     if (data === "auto:binweights:toggle") {
       autoConfig.binaryUseWeights = !autoConfig.binaryUseWeights;
+      await sendAutoMenu(chatId, msgId);
+      return;
+    }
+    if (data === "auto:binrsi5:toggle" || data === "auto:bintrap:toggle") {
+      if (data === "auto:binrsi5:toggle") {
+        autoConfig.binaryUseRsi5 = !autoConfig.binaryUseRsi5;
+        // the scan timing depends on it (8 s before vs 3 s after the minute)
+        if (autoConfig.enabled) restartAutoScanner(bot, ownerChatId, lastSignalTimeLocal);
+      } else autoConfig.binaryUseTrap = !autoConfig.binaryUseTrap;
       await sendAutoMenu(chatId, msgId);
       return;
     }

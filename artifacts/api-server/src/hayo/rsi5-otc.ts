@@ -30,6 +30,10 @@ const PENETRATION = 3.0;          // SignalMode 3 "Deep Penetration"
 const COOLDOWN = 5;               // SEQ_COOLDOWN, SameDirCooldown
 const TREND_EMA = 21, TREND_SLOPE_BARS = 3, STRONG_SLOPE_ATR = 0.35, HTF_EMA = 21;
 const SR_LOOKBACK = 80, SR_PIVOT = 2, SR_ZONE_ATR = 0.5, SR_BREAK_ATR = 0.3;
+// first bar every band is defined on: longest stdev window + midline + RSI warm-up
+const WARMUP = Math.max(...RSI5_ENGINES.map(e => e.dev + e.half + e.len)) + 1;
+/** Higher timeframe that confirms the trend gate (the indicator uses M5 on M1). */
+export const RSI5_HTF: Record<string, string | null> = { "1m": "5m", "5m": "15m", "15m": "1h", "30m": "4h", "1h": "4h", "4h": "1d", "1d": null };
 
 export interface Rsi5Options {
   centered?: boolean;             // reproduce the repainting midline (research only)
@@ -119,7 +123,7 @@ function srAllows(b: Rsi5Bar[], i: number, atr: number, buy: boolean): boolean {
  * uses the chart slope alone.
  */
 export function detectRsi5Signals(bars: Rsi5Bar[], htf: Rsi5Bar[] | null = null, opt: Rsi5Options = {}): Rsi5Event[] {
-  const n = bars.length; if (n < 260) return [];
+  const n = bars.length; if (n < WARMUP + 2) return [];
   const centered = !!opt.centered, minVotes = opt.minVotes ?? 1;
   const trendGate = opt.trendGate ?? true, srGuard = opt.srGuard ?? true;
   const closes = bars.map(b => b.close);
@@ -138,7 +142,7 @@ export function detectRsi5Signals(bars: Rsi5Bar[], htf: Rsi5Bar[] | null = null,
   };
   const out: Rsi5Event[] = [];
   let lastBuy = -1e9, lastSell = -1e9;
-  for (let i = 260; i < n; i++) {
+  for (let i = WARMUP; i < n; i++) {
     const bv: number[] = [], sv: number[] = [];
     eng.forEach((e, k) => {
       const r = e.rs[i], p = e.rs[i - 1];
