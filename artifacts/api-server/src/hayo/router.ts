@@ -108,7 +108,7 @@ import {
   addMessage, getConversationMessages,
   saveUploadedFile, getUserFiles, getFileById,
   getActivePlans, getPlanById, seedDefaultPlans, seedOwnerAccount, ensureSubscriptionSchema,
-  ensureSignalJournalSchema, insertSignalJournal, getOpenSignals, closeSignalJournal, getJournalList, getJournalStats,
+  ensureSignalJournalSchema, insertSignalJournal, getOpenSignals, closeSignalJournal, closeSignalJournalMg, getJournalList, getJournalStats,
   getUserActiveSubscription, createSubscription, getEffectivePlan,
   getOrCreateDailyUsage, incrementUsage,
   checkCredits, deductCredits, CREDIT_COSTS,
@@ -171,17 +171,45 @@ async function evaluateSignalJournal(): Promise<void> {
     const [pair, timeframe] = key.split("|");
     const symbol = tdSymbolMap[pair];
     if (!symbol) continue;
-    let candles: Array<{ high: number; low: number; close: number; time: number }> = [];
+    let candles: Array<{ open: number; high: number; low: number; close: number; time: number }> = [];
     try {
       const td = await fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${timeframe}&outputsize=200&apikey=__API_KEY__`);
       if (td?.values && Array.isArray(td.values)) {
-        candles = td.values.map((c: any) => ({ high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close), time: toUtcMs(String(c.datetime)) })).filter((c: any) => !Number.isNaN(c.time));
+        candles = td.values.map((c: any) => ({ open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close), time: toUtcMs(String(c.datetime)) })).filter((c: any) => !Number.isNaN(c.time));
       }
     } catch { /* skip group this cycle */ }
     for (const s of sigs) {
       const created = new Date(s.createdAt).getTime();
       // Binary option: graded ONLY by where price is at expiry vs. entry.
       // Win pays BINARY_PAYOUT (R = +payout), loss costs the stake (R = -1).
+      // HAYO ULTIMATE FUSION: graded like the indicator's own ledger, by candle colour —
+      // the NEXT candle after the alert (sent in the signal candle's last
+      // seconds), then ×2 on the one after (G1), then ×4 (G2). R is the net of
+      // that martingale sequence.
+      if (s.source === "tg-fusion") {
+        const tfMs = TF_MS[timeframe] ?? 6e4;
+        const seq = candles.filter(c => c.time > created).sort((a, b) => a.time - b.time);
+        if (seq.length && seq[0].time - created <= tfMs) {
+          const sign = s.direction === "BUY" ? 1 : -1;
+          let staked = 0, step: string | null = null, r = 0;
+          for (let k = 0; k < 3; k++) {
+            const c = seq[k];
+            if (!c || c.time + tfMs > now) break;                   // candle not closed yet
+            const stake = 2 ** k, d = Math.sign(c.close - c.open) * sign;
+            if (d > 0) { step = `G${k}`; r = stake * BINARY_PAYOUT - staked; break; }
+            if (d === 0) { step = k ? `T${k}` : "T"; r = -staked; break; } // doji: refund of this step
+            staked += stake;
+            if (k === 2) { step = "L"; r = -staked; }
+          }
+          if (step) {
+            const status = step.startsWith("G") ? "win" : step === "T" ? "expired" : "loss";
+            await closeSignalJournalMg(s.id, status, null, Number(r.toFixed(2)), step).catch(() => {});
+          }
+        } else if (now - created > Math.max(3 * 864e5, 5 * (TF_MS[timeframe] ?? 6e4))) {
+          await closeSignalJournal(s.id, "expired", null, null).catch(() => {});
+        }
+        continue;
+      }
       if (BINARY_JOURNAL_SOURCES.has(s.source)) {
         const derivContract = String(s.note ?? "").match(/deriv-contract:(\d+);deriv-minutes:(\d+);deriv-purchase:(\d+);deriv-stake:([\d.]+)/);
         if (derivContract) {

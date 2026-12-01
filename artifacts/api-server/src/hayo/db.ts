@@ -437,6 +437,21 @@ export async function closeSignalJournal(id: number, status: "win" | "loss" | "e
   await db.execute(sql`UPDATE "signalJournal" SET "status" = ${status}, "closePrice" = ${closePrice}, "outcomeR" = ${outcomeR}, "closedAt" = now() WHERE "id" = ${id}`);
 }
 
+/** Close a martingale-graded signal and record which step settled it (mg:G0|G1|G2|L|T|T1|T2). */
+export async function closeSignalJournalMg(id: number, status: "win" | "loss" | "expired", closePrice: number | null, outcomeR: number | null, step: string): Promise<void> {
+  if (!db) return;
+  await db.execute(sql`UPDATE "signalJournal" SET "status" = ${status}, "closePrice" = ${closePrice}, "outcomeR" = ${outcomeR},
+    "note" = COALESCE("note", '') || ${";mg:" + step}, "closedAt" = now() WHERE "id" = ${id}`);
+}
+
+/** Graded HAYO ULTIMATE FUSION trades, oldest first (for the every-20-trades report). */
+export async function getFusionClosedTrades(): Promise<Array<{ note: string | null; outcomeR: number | null }>> {
+  if (!db) return [];
+  const res: any = await db.execute(sql`SELECT "note", "outcomeR" FROM "signalJournal"
+    WHERE "source" = 'tg-fusion' AND "status" <> 'open' AND "note" LIKE '%;mg:%' ORDER BY "closedAt" ASC, "id" ASC`);
+  return res.rows ?? res ?? [];
+}
+
 export async function getJournalList(limit = 50, userId?: number | null): Promise<any[]> {
   if (!db) return [];
   const res: any = userId != null
@@ -452,10 +467,10 @@ export async function getJournalList(limit = 50, userId?: number | null): Promis
  */
 export async function getJournalStats(userId?: number | null, kind: "forex" | "binary" | "weights" | "trap" | "all" = "forex"): Promise<any> {
   if (!db) return null;
-  const kindSql = kind === "binary" ? sql`"source" IN ('tg-bin', 'tg-wgt', 'tg-box', 'tg-trap', 'tg-tmasr', 'tg-conv-bin', 'tg-conv-shadow')`
+  const kindSql = kind === "binary" ? sql`"source" IN ('tg-bin', 'tg-wgt', 'tg-box', 'tg-trap', 'tg-tmasr', 'tg-fusion', 'tg-conv-bin', 'tg-conv-shadow')`
     : kind === "weights" ? sql`"source" = 'tg-wgt'`
     : kind === "trap" ? sql`"source" = 'tg-trap'`
-    : kind === "forex" ? sql`"source" NOT IN ('tg-bin', 'tg-wgt', 'tg-box', 'tg-trap', 'tg-tmasr', 'tg-conv-bin', 'tg-conv-shadow')`
+    : kind === "forex" ? sql`"source" NOT IN ('tg-bin', 'tg-wgt', 'tg-box', 'tg-trap', 'tg-tmasr', 'tg-fusion', 'tg-conv-bin', 'tg-conv-shadow')`
     : sql`TRUE`;
   const whereClause = userId != null ? sql`WHERE "userId" = ${userId} AND ${kindSql}` : sql`WHERE ${kindSql}`;
   const res: any = await db.execute(sql`
