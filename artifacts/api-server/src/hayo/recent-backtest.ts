@@ -33,7 +33,15 @@ export async function fetchHistory(symbol: string, tf: string, fromMs: number, t
   const ms = TF_MS[tf], out = new Map<number, Bar>();
   let cursor = toMs;
   for (let page = 0; page < 120 && cursor > fromMs; page++) {
-    const r = await fetcher(symbol, TF_IV[tf], 1000, cursor);
+    // The free feed throttles long paged downloads (and the shared circuit
+    // breaker then pauses every caller ~45 s): wait it out and retry instead of
+    // silently dropping the pair from the test (which skipped 11 of 14 pairs).
+    let r = await fetcher(symbol, TF_IV[tf], 1000, cursor);
+    for (const waitMs of pauseMs ? [5_000, 30_000, 50_000] : []) {
+      if (r && r.values.length) break;
+      await sleep(waitMs);
+      r = await fetcher(symbol, TF_IV[tf], 1000, cursor);
+    }
     if (!r || r.values.length === 0) break;
     let oldest = Infinity;
     for (const v of r.values) {
