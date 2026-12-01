@@ -18,6 +18,7 @@ import { technicalVerdict, aiDecisionGates, DEFAULT_MIN_AGREEMENT, type TechVerd
 import { lastBarFusionSignal, FUSION_HTF, fusionWarmup, normalizeFusion, DEFAULT_FUSION, FUSION_LIMITS, type FusionBar, type FusionSettings } from "../hayo/hayo-fusion";
 import { decideSignal, trapAgreement, TRAP_POLICY, WEIGHTS_MIN_GRADE, minGradeFor, setFastGradeOverride, type MinGrade } from "../hayo/signal-policy";
 import { runRecentBacktest, winRate, netStakes, margin95, type BacktestResult } from "../hayo/recent-backtest";
+import { runTechBacktest, techBacktestReport, TECH_DEFAULT_DAYS } from "../hayo/tech-backtest";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
 import { loadBotSetting, saveBotSetting } from "../hayo/db";
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "../hayo/meta-model";
@@ -25,7 +26,7 @@ import { freshExtremeNoLine, trendMisaligned, type TrendGateMode } from "../hayo
 import { executeDerivSignal, getDerivSettings, updateDerivSettings, setDerivToken, derivAccount, setDerivNotifier } from "../hayo/deriv-bridge";
 import {
   calcRSI, calcMACD, calcBB, calcATR, calcStochastic, calcWilliamsR,
-  calcPivotPoints, calcADX, calcStrategies, calcFilters, spreadCostPct, TYPICAL_SPREAD, toUtcMs,
+  calcPivotPoints, calcADX, calcStrategies, calcFilters, spreadCostPct, TYPICAL_SPREAD, toUtcMs, analyzeWindow,
   type StrategySignal, type FilterResult,
 } from "../hayo/market-analysis";
 
@@ -521,20 +522,13 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
   const dec    = p.decimals;
   const fmt    = (n: number) => n.toFixed(dec);
 
-  const RSI    = calcRSI(closes);
-  const SMA20  = smaN(closes, 20);
-  const SMA50  = smaN(closes, 50);
-  const SMA200 = closes.length >= 200 ? smaN(closes, 200) : null;
-  const MACD   = calcMACD(closes);
-  const BB     = calcBB(closes);
-  const ATR    = calcATR(highs, lows, closes);
-  // Extra indicators for the full 15-strategy set (same as the web engine).
-  const STOCH  = calcStochastic(closes, highs, lows);
-  const WILLR  = calcWilliamsR(closes, highs, lows);
-  const PIVOTS = calcPivotPoints(highs, lows, closes, rawCandles.map((c: any) => c.datetime));
-  const ADX    = calcADX(highs, lows, closes);
-  const strategies = calcStrategies(closes, highs, lows, SMA20, SMA50, SMA200, RSI, MACD, BB, ATR, STOCH, WILLR, ADX, PIVOTS, opens, volumes);
-  const filters    = calcFilters(price, SMA20, SMA50, SMA200, RSI, ATR, closes, { highs, lows, market24x7: pair === "BTCUSD" || pair === "ETHUSD" });
+  // One shared computation (hayo/market-analysis analyzeWindow) — the replay
+  // backtest (/backtest_tech) runs the very same code on historical windows.
+  const W = analyzeWindow(
+    rawCandles.map((c: any, i: number) => ({ open: opens[i], high: highs[i], low: lows[i], close: closes[i], volume: volumes[i], time: c.datetime })),
+    { market24x7: pair === "BTCUSD" || pair === "ETHUSD" },
+  );
+  const { RSI, SMA20, SMA50, SMA200, MACD, BB, ATR, STOCH, WILLR, PIVOTS, ADX, strategies, filters } = W;
 
   const marketResult = {
     price, fmt, RSI, SMA20, SMA50, SMA200, MACD, BB, ATR,
@@ -1122,7 +1116,9 @@ function buildRecommendation(
     aiResults.some((r: any) => ["BUY", "SELL", "HOLD"].includes(r.signal))
       ? `<b>━━ ✅ القرار النهائي — الأكثر توافقاً بين نماذج AI ━━</b>`
       : `<b>━━ ✅ القرار النهائي — تحليل فني (بدون AI) ━━</b>`,
-    rec.dir === "HOLD" ? dirLabel : `${dirLabel} | ثقة <code>${rec.conf}%</code>`,
+    // Technical path: rec.conf is the weighted evidence agreement, not a win rate;
+    // AI path: the models' self-reported confidence. Name each for what it is.
+    rec.dir === "HOLD" ? dirLabel : `${dirLabel} | ${aiResults.some((r: any) => ["BUY", "SELL", "HOLD"].includes(r.signal)) ? "ثقة AI المعلنة" : "توافق الأدلة"} <code>${rec.conf}%</code> <i>(ليست نسبة فوز)</i>`,
     `📝 <i>${rec.reasons.join("، ")}.</i>`,
   ];
   for (const b of rec.blockers) out.push(`⛔ ${b}`);
@@ -1446,6 +1442,7 @@ function buildAIMsg(
 // Each sent signal starts a 4h cooldown for that pair/TF (only when SENT).
 // ─── /backtest: replay the live binary signals on recent Dukascopy data ──
 let backtestRunning = false;
+let techBacktestStop = false;
 function backtestReport(results: BacktestResult[]): string {
   const r0 = results[0];
   const m = WEIGHT_MODELS[r0.modelId];
@@ -2959,6 +2956,65 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       console.warn("[Backtest] error:", e?.message);
       try { await bot.sendMessage(chatId, `❌ فشل الاختبار: ${e?.message ?? e}`); } catch {}
     } finally { backtestRunning = false; }
+  });
+
+  // /backtest_tech PAIR TF [Hn] [days] [aNN] — replay the technical verdict and the
+  // evidence model on history (owner only, one run at a time, /backtest_stop).
+  bot.onText(/^\/backtest_stop\b/, async (msg) => {
+    if (!isOwner(msg.chat.id)) return;
+    techBacktestStop = true;
+    try { await bot.sendMessage(msg.chat.id, backtestRunning ? "⏹ سيتوقف الاختبار ويرسل ما حسبه حتى الآن." : "لا يوجد اختبار قيد التشغيل."); } catch {}
+  });
+  bot.onText(/^\/backtest_tech\b(.*)$/, async (msg, match) => {
+    const chatId = msg.chat.id;
+    if (!isOwner(chatId)) return;
+    const args = (match?.[1] ?? "").trim().split(/\s+/).filter(Boolean);
+    let pair = "EURUSD", tf = "5m", H = 1, days: number | undefined, minAgreement = autoConfig.minConsensus || 70;
+    for (const a of args) {
+      const c = a.toUpperCase().replace("/", "");
+      if (PAIRS[c]) pair = c;
+      else if (/^(1m|5m|15m|30m|1h)$/i.test(a)) tf = a.toLowerCase();
+      else if (/^h\d+$/i.test(a)) H = Math.max(1, Math.min(20, Number(a.slice(1))));
+      else if (/^a\d+$/i.test(a)) minAgreement = Math.max(50, Math.min(95, Number(a.slice(1))));
+      else if (/^\d+$/.test(a)) days = Math.max(1, Math.min(400, Number(a)));
+    }
+    if (!args.length) {
+      try {
+        await bot.sendMessage(chatId, [
+          "🧪 <b>اختبار التحليل الفني على التاريخ</b>",
+          "<code>/backtest_tech EURUSD 5m h1 30</code>",
+          "الزوج، الفريم (1m 5m 15m 30m 1h)، المدة hN بالشموع، عدد الأيام (اختياري)، aNN حد التطابق.",
+          `الأيام الافتراضية: ${Object.entries(TECH_DEFAULT_DAYS).map(([k, v]) => `${k}=${v}`).join("، ")}. يستغرق 1–5 دقائق.`,
+        ].join("\n"), { parse_mode: "HTML" });
+      } catch {}
+      return;
+    }
+    if (backtestRunning) { try { await bot.sendMessage(chatId, "⏳ اختبار آخر قيد التشغيل — انتظر انتهاءه أو /backtest_stop."); } catch {} return; }
+    backtestRunning = true; techBacktestStop = false;
+    const started = Date.now();
+    try {
+      const head = `🧪 ${PAIRS[pair].label} ${tf} — مدة ${H} شمعة`;
+      const status = await bot.sendMessage(chatId, `${head}\n⏳ بدء الاختبار…`);
+      const res = await runTechBacktest({
+        pair, symbol: PAIRS[pair].tdSymbol, tf, H, days, minAgreement, market24x7: pair === "BTCUSD" || pair === "ETHUSD",
+        window: TIMEFRAMES[tf]?.outputsize,
+        shouldStop: () => techBacktestStop || Date.now() - started > 8 * 60_000,
+        onProgress: async (m) => { try { await bot.editMessageText(`${head}\n${m}`, { chat_id: chatId, message_id: status.message_id }); } catch {} },
+      });
+      if (res.evidence) {
+        // Candidate only — activating it in live signals is a separate, explicit step.
+        await saveBotSetting(`techModel:${pair}:${tf}:h${H}`, {
+          at: Date.now(), from: res.from, to: res.to, model: res.evidence.model,
+          oos: { brier: res.evidence.brier, brierBase: res.evidence.brierBase, testN: res.evidence.testN,
+            byThreshold: res.evidence.byThreshold.map(b => ({ thr: b.thr, win: b.t.win, loss: b.t.loss, p: b.randomP })) },
+        });
+      }
+      console.log(`[BacktestTech] ${pair} ${tf} h${H}: verdict n=${res.verdict.total.win + res.verdict.total.loss} win=${winRate(res.verdict.total)?.toFixed(1)}% p=${res.verdict.randomP}`);
+      await deliverLong(bot, chatId, techBacktestReport(res), { editMessageId: status.message_id });
+    } catch (e: any) {
+      console.warn("[BacktestTech] error:", e?.message);
+      try { await bot.sendMessage(chatId, `❌ فشل الاختبار: ${e?.message ?? e}`); } catch {}
+    } finally { backtestRunning = false; techBacktestStop = false; }
   });
 
   // ── Callback Query ─────────────────────────────────────────────

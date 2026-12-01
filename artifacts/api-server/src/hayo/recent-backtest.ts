@@ -21,8 +21,8 @@ import { freshExtremeNoLine, trendMisaligned, type TrendGateMode } from "./extre
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "./meta-model";
 
 type Bar = OhlcBar & { t: number };
-const TF_MS: Record<string, number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000 };
-const TF_IV: Record<string, string> = { "1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h" };
+const TF_MS: Record<string, number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
+const TF_IV: Record<string, string> = { "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1day" };
 const WARM_BARS = 300;           // indicator warm-up fetched before the test window
 export const BINARY_PAYOUT_BT = Number(process.env.HAYO_BINARY_PAYOUT ?? 0.83);
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
