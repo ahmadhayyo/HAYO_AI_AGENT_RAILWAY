@@ -173,8 +173,19 @@ let derivWs: WebSocket | null = null;
 let derivReq = 1;
 const derivPending = new Map<number, { resolve: (m: any) => void; timer: ReturnType<typeof setTimeout> }>();
 const derivErrLogged = new Set<string>();
+// Deriv's public endpoints (same protocol); on failure the next one is tried.
+let derivHostIdx = 0;
 function derivUrl(): string {
-  return process.env.DERIV_WS_URL || `wss://ws.derivws.com/websockets/v3?app_id=${process.env.DERIV_APP_ID || "1089"}`;
+  if (process.env.DERIV_WS_URL) return process.env.DERIV_WS_URL;
+  const hosts = ["ws.derivws.com", "ws.binaryws.com", "green.derivws.com", "blue.derivws.com"];
+  return `wss://${hosts[derivHostIdx % hosts.length]}/websockets/v3?app_id=${process.env.DERIV_APP_ID || "1089"}&l=EN`;
+}
+let derivFailLoggedAt = 0;
+function logDerivFailure(msg: string): void {
+  // Visible, but at most once a minute while it keeps failing.
+  if (Date.now() - derivFailLoggedAt < 60_000) return;
+  derivFailLoggedAt = Date.now();
+  console.warn(`[LiveFeed] Deriv ${msg}`);
 }
 function derivSend(msg: Record<string, unknown>): boolean {
   if (!derivWs || derivWs.readyState !== WebSocket.OPEN) return false;
@@ -192,7 +203,11 @@ async function runDeriv(): Promise<void> {
     await new Promise<void>(done => {
       let lastMsg = Date.now();
       let ws: WebSocket;
-      try { ws = new WebSocket(derivUrl(), { handshakeTimeout: 10_000 }); } catch (e: any) { state.lastError = String(e?.message || e); done(); return; }
+      const url = derivUrl();
+      let opened = false;
+      try {
+        ws = new WebSocket(url, { handshakeTimeout: 10_000, headers: { Origin: "https://app.deriv.com", "User-Agent": "Mozilla/5.0" } });
+      } catch (e: any) { state.lastError = String(e?.message || e); logDerivFailure(`connect error (${url.split("?")[0]}): ${state.lastError}`); derivHostIdx++; done(); return; }
       derivWs = ws;
       state.deriv = "connecting";
       const ping = setInterval(() => derivSend({ ping: 1 }), 25_000);
@@ -207,8 +222,9 @@ async function runDeriv(): Promise<void> {
         done();
       };
       ws.on("open", () => {
+        opened = true;
         state.deriv = "streaming"; state.derivSince = Date.now(); backoff = 2_000;
-        console.log(`[LiveFeed] Deriv connected — ${Object.keys(DERIV_SYMBOL).length} instruments`);
+        console.log(`[LiveFeed] Deriv connected (${url.split("?")[0]}) — ${Object.keys(DERIV_SYMBOL).length} instruments`);
         derivSubscribeAll(false);
       });
       ws.on("message", (raw) => {
@@ -227,10 +243,14 @@ async function runDeriv(): Promise<void> {
           if (sym) onTick(sym, bid > 0 ? bid : q, ask > 0 ? ask : q, Number(m.tick.epoch) * 1000, "deriv-stream");
         }
       });
-      ws.on("error", (e) => { state.lastError = `Deriv: ${e?.message || e}`; });
+      ws.on("error", (e) => {
+        state.lastError = `Deriv: ${e?.message || e}`;
+        logDerivFailure(`error (${url.split("?")[0]}): ${e?.message || e}`);
+      });
       ws.on("close", () => {
         if (state.deriv === "streaming") console.warn("[LiveFeed] Deriv disconnected — reconnecting");
         state.deriv = "reconnecting";
+        if (!opened) derivHostIdx++;                 // never opened → try the next endpoint
         finish();
       });
     });
