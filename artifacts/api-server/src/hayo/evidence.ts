@@ -35,7 +35,7 @@ function emaSeries(x: number[], n: number): number[] {
   return out;
 }
 /** Wilder ATR series. */
-function atrSeries(b: EvBar[], n = 14): number[] {
+export function atrSeries(b: EvBar[], n = 14): number[] {
   const out = new Array(b.length).fill(NaN);
   let a = NaN;
   for (let i = 1; i < b.length; i++) {
