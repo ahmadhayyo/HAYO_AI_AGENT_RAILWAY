@@ -256,9 +256,15 @@ const DUKA_INSTRUMENT: Record<string, string> = {
   "XAU/USD": "XAU/USD", "XAG/USD": "XAG/USD",
 };
 const DUKA_INTERVAL: Record<string, string> = { "1min": "1MIN", "5min": "5MIN", "15min": "15MIN", "30min": "30MIN", "1h": "1HOUR", "4h": "4HOUR", "1day": "1DAY", "1week": "1WEEK" };
+// Circuit breaker: when the public feed refuses a request (it throttles an IP
+// that asks too often) every caller pauses for a while instead of retrying —
+// hammering keeps the block in place.
+let dukaPauseUntil = 0;
+const DUKA_PAUSE_MS = 45_000;
 export async function fetchFromDukascopy(symbol: string, interval: string, outputsize: number, now = Date.now()): Promise<OhlcResult | null> {
   const inst = DUKA_INSTRUMENT[symbol], iv = DUKA_INTERVAL[interval];
   if (!inst || !iv) return null;
+  if (Date.now() < dukaPauseUntil) return null;
   const params = new URLSearchParams({
     path: "chart/json3", instrument: inst, offer_side: "B", interval: iv, splits: "true", stocks: "true",
     limit: String(Math.min(outputsize, 1000)), time_direction: "P", timestamp: String(now), jsonp: "_cb",
@@ -275,7 +281,11 @@ export async function fetchFromDukascopy(symbol: string, interval: string, outpu
       if (res.ok) { const t = await res.text(); if (/\(\s*\[/.test(t)) txt = t; }
     } catch { /* retry */ }
   }
-  if (!txt) return null;
+  if (!txt) {
+    if (Date.now() >= dukaPauseUntil) console.warn(`[Dukascopy] request refused (${symbol} ${interval}) — pausing ${DUKA_PAUSE_MS / 1000}s`);
+    dukaPauseUntil = Date.now() + DUKA_PAUSE_MS;
+    return null;
+  }
   const m = txt.match(/\((\[[\s\S]*\])\)\s*;?\s*$/);
   if (!m) return null;
   let rows: any[];
