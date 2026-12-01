@@ -2523,9 +2523,9 @@ function restartConvergenceScanner(bot: TelegramBot, ownerChatId: number) {
 function liveFeedLine(): string {
   const st = liveFeedStatus();
   const fx = st.oanda === "streaming" ? "✅ OANDA بث مباشر (عملات، ذهب، فضة، US30، نفط)"
-    : st.oanda === "not-configured" ? "⚠️ OANDA غير مفعّل — السعر من مصادر مجانية متأخرة (أضف OANDA_API_TOKEN و OANDA_ACCOUNT_ID في Railway)"
+    : st.deriv === "streaming" ? "✅ Deriv بث مباشر مجاني (العملات، الذهب، الفضة)"
     : st.oanda === "unauthorized" ? "❌ OANDA رفض التوكن — تحقق من OANDA_API_TOKEN / OANDA_ACCOUNT_ID"
-    : `⏳ OANDA: ${st.oanda}`;
+    : `⚠️ لا بث مباشر الآن (Deriv: ${st.deriv}) — السعر من مصادر مجانية متأخرة`;
   const cr = st.binance === "streaming" ? "✅ Binance مباشر (BTC، ETH)" : `⏳ Binance: ${st.binance}`;
   return `${fx}\n${cr}`;
 }

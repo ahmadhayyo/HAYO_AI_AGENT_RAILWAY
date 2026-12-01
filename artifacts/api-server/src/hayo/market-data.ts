@@ -9,7 +9,7 @@
  * the TwelveData convention ("EUR/USD", "XAU/USD", "BTC/USD", "DJIA", "CL").
  */
 
-import { startLiveFeed, liveTick } from "./live-feed";
+import { startLiveFeed, liveTick, fetchDerivCandles } from "./live-feed";
 
 // TwelveData symbol → OANDA instrument (no crypto on OANDA → skipped, caught by Yahoo)
 const OANDA_INSTRUMENT: Record<string, string> = {
@@ -366,6 +366,7 @@ export async function fetchOhlcFallback(symbol: string, interval: string, output
   return firstUsable(symbol, interval, [
     () => fetchFromOanda(symbol, interval, outputsize),
     () => fetchFromBinance(symbol, interval, outputsize),
+    () => { startLiveFeed(); return fetchDerivCandles(symbol, interval, outputsize); },
     () => fetchFromDukascopy(symbol, interval, outputsize),
     () => fetchFromYahoo(symbol, interval, outputsize),
   ]);

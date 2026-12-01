@@ -9,7 +9,13 @@
  *  • FX, metals, US30, WTI — OANDA v20 pricing stream (free fxTrade Practice /
  *    demo account; set OANDA_API_TOKEN + OANDA_ACCOUNT_ID, OANDA_ENV=practice).
  *    Up to 4 prices a second per instrument, heartbeat every 5 s.
+ *  • FX + gold + silver, no account needed — Deriv public market-data WebSocket
+ *    (a binary-options broker; ticks are public, the server connects from its
+ *    own region so the owner's country does not matter). Also serves candles
+ *    (ticks_history) so the throttled free candle feed is barely used.
  *  • BTC, ETH — Binance public ticker (keyless), one request for both every 2 s.
+ *
+ * Priority when several deliver the same symbol: OANDA > Deriv > polling.
  *
  * Prices are BID, like the MT4 chart (and the bid-side Dukascopy candles).
  * From the ticks it also builds the forming candle (real open / high / low),
@@ -17,6 +23,8 @@
  *
  * Symbols use the TwelveData convention ("EUR/USD", "XAU/USD", "DJIA", "CL").
  */
+
+import WebSocket from "ws";
 
 export interface LiveTick { price: number; bid: number; ask: number; at: number; source: string }
 interface MinuteBar { start: number; open: number; high: number; low: number; close: number }
@@ -29,6 +37,14 @@ const OANDA_STREAM_INSTRUMENT: Record<string, string> = {
 };
 const SYMBOL_OF_OANDA: Record<string, string> = Object.fromEntries(Object.entries(OANDA_STREAM_INSTRUMENT).map(([k, v]) => [v, k]));
 const BINANCE_LIVE: Record<string, string> = { "BTC/USD": "BTCUSDT", "ETH/USD": "ETHUSDT" };
+const DERIV_SYMBOL: Record<string, string> = {
+  "EUR/USD": "frxEURUSD", "USD/JPY": "frxUSDJPY", "GBP/USD": "frxGBPUSD", "GBP/JPY": "frxGBPJPY",
+  "USD/CHF": "frxUSDCHF", "AUD/USD": "frxAUDUSD", "NZD/USD": "frxNZDUSD", "USD/CAD": "frxUSDCAD",
+  "EUR/GBP": "frxEURGBP", "EUR/JPY": "frxEURJPY", "EUR/CHF": "frxEURCHF", "AUD/CAD": "frxAUDCAD",
+  "XAU/USD": "frxXAUUSD", "XAG/USD": "frxXAGUSD",
+};
+const SYMBOL_OF_DERIV: Record<string, string> = Object.fromEntries(Object.entries(DERIV_SYMBOL).map(([k, v]) => [v, k]));
+const PRIORITY: Record<string, number> = { "oanda-stream": 3, "deriv-stream": 2, "binance-live": 2 };
 
 const FRESH_MS = 15_000;          // a tick older than this is not "live"
 const MINUTES_KEPT = 1500;        // > 1 day of 1-minute bars per instrument
@@ -38,11 +54,13 @@ const minutes = new Map<string, MinuteBar[]>();   // oldest-first
 // Since when each instrument has been covered WITHOUT a gap (a bar built from
 // ticks is only trusted when the stream saw its whole life).
 const coveredSince = new Map<string, number>();
-const state = { oanda: "off" as string, binance: "off" as string, oandaSince: 0, binanceSince: 0, lastError: "" };
+const state = { oanda: "off" as string, deriv: "off" as string, binance: "off" as string, oandaSince: 0, derivSince: 0, binanceSince: 0, lastError: "" };
 
 function onTick(symbol: string, bid: number, ask: number, at: number, source: string): void {
   if (!(bid > 0) || !(ask > 0) || !isFinite(at)) return;
   const prev = ticks.get(symbol);
+  // A lower-priority source never overrides a higher one that is still live.
+  if (prev && prev.source !== source && (PRIORITY[prev.source] ?? 0) > (PRIORITY[source] ?? 0) && Date.now() - prev.at < FRESH_MS) return;
   if (!prev || at - prev.at > 30_000) coveredSince.set(symbol, at);   // first tick or a gap
   ticks.set(symbol, { price: bid, bid, ask, at, source });
   const start = Math.floor(at / 60_000) * 60_000;
@@ -85,10 +103,10 @@ export function liveBar(symbol: string, startMs: number, tfMs: number): { open: 
 
 /** True while at least one stream is delivering (used to pick the dot-scan pace). */
 export function liveFeedActive(): boolean {
-  return state.oanda === "streaming" || state.binance === "streaming";
+  return state.oanda === "streaming" || state.deriv === "streaming" || state.binance === "streaming";
 }
 
-export function liveFeedStatus(): { oanda: string; binance: string; oandaSince: number; binanceSince: number; lastError: string; instruments: { symbol: string; ageMs: number; source: string }[] } {
+export function liveFeedStatus(): { oanda: string; deriv: string; binance: string; oandaSince: number; derivSince: number; binanceSince: number; lastError: string; instruments: { symbol: string; ageMs: number; source: string }[] } {
   const now = Date.now();
   return { ...state, instruments: [...ticks.entries()].map(([symbol, t]) => ({ symbol, ageMs: now - t.at, source: t.source })) };
 }
@@ -150,6 +168,107 @@ async function runOandaStream(): Promise<void> {
   }
 }
 
+// ─── Deriv public WebSocket (ticks + candles, no account) ─────────────
+let derivWs: WebSocket | null = null;
+let derivReq = 1;
+const derivPending = new Map<number, { resolve: (m: any) => void; timer: ReturnType<typeof setTimeout> }>();
+const derivErrLogged = new Set<string>();
+function derivUrl(): string {
+  return process.env.DERIV_WS_URL || `wss://ws.derivws.com/websockets/v3?app_id=${process.env.DERIV_APP_ID || "1089"}`;
+}
+function derivSend(msg: Record<string, unknown>): boolean {
+  if (!derivWs || derivWs.readyState !== WebSocket.OPEN) return false;
+  try { derivWs.send(JSON.stringify(msg)); return true; } catch { return false; }
+}
+function derivSubscribeAll(onlyStale: boolean): void {
+  for (const [sym, d] of Object.entries(DERIV_SYMBOL)) {
+    if (onlyStale && liveTick(sym, 60_000)) continue;
+    derivSend({ ticks: d, subscribe: 1 });
+  }
+}
+async function runDeriv(): Promise<void> {
+  let backoff = 2_000;
+  for (;;) {
+    await new Promise<void>(done => {
+      let lastMsg = Date.now();
+      let ws: WebSocket;
+      try { ws = new WebSocket(derivUrl(), { handshakeTimeout: 10_000 }); } catch (e: any) { state.lastError = String(e?.message || e); done(); return; }
+      derivWs = ws;
+      state.deriv = "connecting";
+      const ping = setInterval(() => derivSend({ ping: 1 }), 25_000);
+      // Re-subscribe instruments without fresh ticks (a market that was closed —
+      // weekend, daily break — refuses the subscription; ask again later).
+      const resub = setInterval(() => derivSubscribeAll(true), 5 * 60_000);
+      const watchdog = setInterval(() => { if (Date.now() - lastMsg > 70_000) { try { ws.terminate(); } catch { /* */ } } }, 10_000);
+      const finish = () => {
+        clearInterval(ping); clearInterval(resub); clearInterval(watchdog);
+        if (derivWs === ws) derivWs = null;
+        for (const [id, p] of derivPending) { clearTimeout(p.timer); p.resolve({ error: { code: "Disconnected" } }); derivPending.delete(id); }
+        done();
+      };
+      ws.on("open", () => {
+        state.deriv = "streaming"; state.derivSince = Date.now(); backoff = 2_000;
+        console.log(`[LiveFeed] Deriv connected — ${Object.keys(DERIV_SYMBOL).length} instruments`);
+        derivSubscribeAll(false);
+      });
+      ws.on("message", (raw) => {
+        lastMsg = Date.now();
+        let m: any; try { m = JSON.parse(raw.toString()); } catch { return; }
+        const pending = typeof m.req_id === "number" ? derivPending.get(m.req_id) : undefined;
+        if (pending) { clearTimeout(pending.timer); derivPending.delete(m.req_id); pending.resolve(m); return; }
+        if (m.error) {
+          const key = `${m.echo_req?.ticks ?? m.msg_type}:${m.error.code}`;
+          if (!derivErrLogged.has(key)) { derivErrLogged.add(key); console.warn(`[LiveFeed] Deriv ${key}: ${m.error.message}`); }
+          return;
+        }
+        if (m.msg_type === "tick" && m.tick) {
+          const sym = SYMBOL_OF_DERIV[m.tick.symbol];
+          const q = Number(m.tick.quote), bid = Number(m.tick.bid), ask = Number(m.tick.ask);
+          if (sym) onTick(sym, bid > 0 ? bid : q, ask > 0 ? ask : q, Number(m.tick.epoch) * 1000, "deriv-stream");
+        }
+      });
+      ws.on("error", (e) => { state.lastError = `Deriv: ${e?.message || e}`; });
+      ws.on("close", () => {
+        if (state.deriv === "streaming") console.warn("[LiveFeed] Deriv disconnected — reconnecting");
+        state.deriv = "reconnecting";
+        finish();
+      });
+    });
+    await new Promise(r => setTimeout(r, backoff));
+    backoff = Math.min(backoff * 2, 60_000);
+  }
+}
+
+const DERIV_GRAN: Record<string, number> = { "1min": 60, "5min": 300, "15min": 900, "30min": 1800, "1h": 3600, "4h": 14400, "1day": 86400 };
+/**
+ * Candles from Deriv over the open socket — TwelveData shape, NEWEST-first
+ * (the forming candle included; callers drop it). Null when unavailable.
+ */
+export async function fetchDerivCandles(symbol: string, interval: string, outputsize: number): Promise<{ status: "ok"; values: any[]; meta: { source: string } } | null> {
+  const d = DERIV_SYMBOL[symbol], g = DERIV_GRAN[interval];
+  if (!d || !g || state.deriv !== "streaming") return null;
+  const req_id = derivReq++;
+  const res: any = await new Promise(resolve => {
+    const timer = setTimeout(() => { derivPending.delete(req_id); resolve(null); }, 10_000);
+    derivPending.set(req_id, { resolve, timer });
+    if (!derivSend({ ticks_history: d, end: "latest", count: Math.min(Math.max(outputsize, 1), 5000), style: "candles", granularity: g, req_id })) {
+      clearTimeout(timer); derivPending.delete(req_id); resolve(null);
+    }
+  });
+  if (!res || res.error || !Array.isArray(res.candles) || res.candles.length === 0) {
+    if (res?.error) {
+      const key = `candles:${d}:${res.error.code}`;
+      if (!derivErrLogged.has(key)) { derivErrLogged.add(key); console.warn(`[LiveFeed] Deriv ${key}: ${res.error.message ?? ""}`); }
+    }
+    return null;
+  }
+  const values = res.candles
+    .filter((c: any) => [c.open, c.high, c.low, c.close, c.epoch].every((x: any) => isFinite(Number(x))))
+    .map((c: any) => ({ datetime: new Date(Number(c.epoch) * 1000).toISOString(), open: String(c.open), high: String(c.high), low: String(c.low), close: String(c.close), volume: "0" }))
+    .reverse();
+  return values.length ? { status: "ok", values, meta: { source: "deriv" } } : null;
+}
+
 // ─── Binance (crypto) — one request for both symbols every 2 s ────────
 async function runBinancePoll(): Promise<void> {
   const syms = Object.values(BINANCE_LIVE);
@@ -183,5 +302,6 @@ export function startLiveFeed(): void {
   started = true;
   if (process.env.HAYO_LIVE_FEED === "off") { state.oanda = state.binance = "disabled"; return; }
   void runOandaStream();
+  if (process.env.HAYO_DERIV_FEED !== "off") void runDeriv();
   void runBinancePoll();
 }
