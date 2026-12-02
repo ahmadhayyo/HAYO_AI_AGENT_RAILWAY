@@ -1462,10 +1462,16 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
   const tfMin = TF_MINUTES[tf] ?? 1, adx = d.ADX?.adx ?? 20;
   const n = autoConfig.binaryExpiry > 0 ? autoConfig.binaryExpiry : adx >= 30 ? 10 : adx >= 25 ? 7 : adx >= 20 ? 5 : 3;
   const tfs = pr.timeframes.map(t => `${t.tf} ${t.trend === 1 ? "📈" : t.trend === -1 ? "📉" : "↔️"}`).join(" · ");
-  const fxLine = forexOk && pl.sl !== null
+  // the exit rule Claude Edge measured best for this cell (the plan's TP2 by default)
+  const exitRule = cell?.exit ?? "tp2";
+  const fxEntry = pl.entryFrom ?? tradePrice(d);
+  let fxSl = pl.sl, fxTps = pl.tps.map(t => t.price);
+  if (exitRule === "tp1" && fxTps.length) fxTps = [fxTps[0]];
+  else if (exitRule === "atr" && pr.atr > 0) { const a = 1.5 * pr.atr, k = isBuy ? 1 : -1; fxSl = fxEntry - k * a; fxTps = [fxEntry + k * a]; }
+  const fxLine = forexOk && fxSl !== null
     ? `💱 <b>فوركس:</b> ${pl.pending ? `${isBuy ? "Buy Stop" : "Sell Stop"} عند <code>${f(pl.entryFrom!)}</code> بعد إغلاق خلف المستوى`
         : pl.entryType === "pullback" ? `${isBuy ? "Buy Limit" : "Sell Limit"} عند الارتداد إلى <code>${f(pl.entryFrom!)}</code>`
-        : `دخول الآن <code>${f(pl.entryFrom!)}</code>`} | وقف <code>${f(pl.sl)}</code> | أهداف ${pl.tps.map(t => `<code>${f(t.price)}</code>`).join(" / ")}`
+        : `دخول الآن <code>${f(pl.entryFrom!)}</code>`} | وقف <code>${f(fxSl!)}</code> | ${fxTps.length > 1 ? "أهداف" : "الهدف"} ${fxTps.map(t => `<code>${f(t)}</code>`).join(" / ")}${exitRule !== "tp2" ? ` <i>(خروج ${exitRule === "tp1" ? "عند الهدف الأول" : "1.5 ATR"} — الأفضل تاريخياً)</i>` : ""}`
     : `💱 فوركس: لا — ${escHtml(fxWhy || "غير مؤهلة")}`;
   const binLine = binaryOk
     ? `🎰 <b>ثنائي:</b> ${isBuy ? "CALL" : "PUT"} الآن — <b>${n} ${n === 1 ? "شمعة" : "شموع"}</b> (${n * tfMin} د)`
@@ -1493,11 +1499,11 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
     const rb: Recommendation = { dir: side!, conf: pl.confluence, entry: px, sl: NaN, tp: NaN, rr: NaN, levelsFrom: "", reasons: [pr.summary], blockers: [], costPct: null, expiry: n, expiryFrom: "fixed" };
     await journalRecommendation(pair, TIMEFRAMES[tf].interval, rb, "tg-pro-bin", undefined, `engine:pro:v1;grade:${pl.grade};conf:${pl.confluence}`);
   }
-  if (forexOk && pl.sl !== null) {
-    const tp = (pl.tps[1] ?? pl.tps[0])?.price ?? NaN;
-    const rf: Recommendation = { pro: pr, dir: side!, conf: pl.confluence, entry: pl.entryFrom ?? px, sl: pl.sl, tp, rr: NaN, levelsFrom: "PRO", reasons: [pr.summary], blockers: [], costPct: null };
+  if (forexOk && fxSl !== null) {
+    const tp = exitRule === "tp2" ? ((pl.tps[1] ?? pl.tps[0])?.price ?? NaN) : (fxTps[0] ?? NaN);
+    const rf: Recommendation = { pro: pr, dir: side!, conf: pl.confluence, entry: pl.entryFrom ?? px, sl: fxSl, tp, rr: NaN, levelsFrom: "PRO", reasons: [pr.summary], blockers: [], costPct: null };
     await journalRecommendation(pair, TIMEFRAMES[tf].interval, rf, o.useAI ? "tg-pro-auto-ai" : "tg-pro-auto");
-    if (immediate) enqueueEaSignal({ pair, dir: side!, entry: rf.entry, sl: pl.sl, source: `PRO ${pl.grade} ${tf}` }).catch(err => console.warn("[EA] enqueue failed:", err?.message));
+    if (immediate) enqueueEaSignal({ pair, dir: side!, entry: rf.entry, sl: fxSl, source: `PRO ${pl.grade} ${tf}` }).catch(err => console.warn("[EA] enqueue failed:", err?.message));
   }
   try { enqueueEaMark({ pair, dir: side!, price: px, kind: binaryOk ? "binary" : "forex", candles: binaryOk ? n : 0 }); } catch { /* draw-only */ }
   summary.sent++;
