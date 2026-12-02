@@ -986,7 +986,7 @@ function ModelCard({ provider, result, isLoading }: {
 // The answer most models agree on — a tie is NOT a consensus, at least 2
 // models must answer, and the AI only CONFIRMS the technical analysis: it is
 // held if it contradicts the technical side or a filter gate forbids trading.
-function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalVerdict"], dec?: TradingData["decision"]) {
+function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalVerdict"], dec?: TradingData["decision"], pro?: ProReport | null) {
   const available = results.filter(r => r.available && !r.error);
   const buys  = available.filter(r => r.signal === "BUY").length;
   const sells = available.filter(r => r.signal === "SELL").length;
@@ -998,6 +998,15 @@ function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalV
   const voters = available.filter(r => r.signal === decision);
   const avgConf = voters.length ? Math.round(voters.reduce((s, r) => s + r.confidence, 0) / voters.length) : 0;
   if (decision !== "HOLD" && available.length < 2) { note = "نموذج واحد فقط أجاب — التوافق يحتاج نموذجين على الأقل"; decision = "HOLD"; }
+  if (pro) {
+    // The professional report decides; the AI models confirm it or veto it.
+    const want = pro.plan.action === "WAIT" ? null : pro.plan.action;
+    if (!want) { if (decision !== "HOLD") note = "خطة التقرير الفني: انتظار — AI لا يفتح صفقة وحده"; return { available, buys, sells, holds, decision: "HOLD" as const, note, avgConf }; }
+    const agree = available.filter(r => r.signal === want).length;
+    if (available.length < 2) return { available, buys, sells, holds, decision: "HOLD" as const, note: "يلزم نموذجان على الأقل لتأكيد الخطة", avgConf };
+    if (agree * 2 < available.length) return { available, buys, sells, holds, decision: "HOLD" as const, note: `AI لم يؤكد خطة التقرير (${agree}/${available.length} يؤيد ${want === "BUY" ? "الشراء" : "البيع"})`, avgConf };
+    return { available, buys, sells, holds, decision: want, note: `AI يؤكد خطة التقرير (${agree}/${available.length})`, avgConf };
+  }
   if (dec?.source === "calibrated") {
     // A calibrated model decides; the AI can only confirm it or veto it.
     if (dec.direction === "HOLD") { if (decision !== "HOLD") note = "النموذج المُعايَر: لا دخول — AI لا يستطيع فتح صفقة وحده"; decision = "HOLD"; }
@@ -1024,12 +1033,13 @@ interface ProLevel { price: number; kinds: string[]; strength: 1 | 2 | 3; distAt
 interface ProReport {
   pair: string; tf: string; price: number; atr: number; decimals: number;
   bias: { dir: "BUY" | "SELL" | "NEUTRAL"; score: number; label: string };
-  timeframes: { tf: string; trend: 1 | -1 | 0; trendLabel: string; strength: string; ema: string; structure: string; rsi: number; adx: number; macd: string; note: string }[];
+  timeframes: { tf: string; role?: string; trend: 1 | -1 | 0; trendLabel: string; strength: string; ema: string; structure: string; rsi: number; adx: number; macd: string; note: string }[];
   structure: { event: string; lastHigh: number | null; lastLow: number | null; phase: string };
   momentum: { rsi: number; rsiZone: string; macd: string; divergence: string | null };
   volatility: { atr: number; atrPct: number; regime: string; adr: number | null; todayRange: number | null; adrUsedPct: number | null };
   resistances: ProLevel[]; supports: ProLevel[];
-  plan: { action: "BUY" | "SELL" | "WAIT"; entryType: string; entryLabel: string; entryFrom: number | null; entryTo: number | null; sl: number | null;
+  trendlines?: { kind: "support" | "resistance"; tf: string; now: number; touches: number; broken: boolean; brokeBarsAgo: number | null; distAtr: number; label: string }[];
+  plan: { action: "BUY" | "SELL" | "WAIT"; entryType: string; pending?: boolean; entryLabel: string; entryFrom: number | null; entryTo: number | null; sl: number | null;
     tps: { price: number; rr: number; label: string }[]; invalidation: string; grade: "A" | "B" | "C" | "—"; confluence: number; pros: string[]; cons: string[]; blockers: string[] };
   primary: { dir: "BUY" | "SELL"; title: string; trigger: string; targets: string; invalidation: string } | null;
   alternative: { dir: "BUY" | "SELL"; title: string; trigger: string; targets: string; invalidation: string } | null;
@@ -1055,11 +1065,11 @@ function ProReportCard({ r }: { r: ProReport }) {
       {/* Header */}
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-lg">📑</span>
-        <span className="font-bold text-sm text-white/90">التقرير الفني الاحترافي — {r.pair} · {r.tf}</span>
+        <span className="font-bold text-sm text-white/90">🏁 القرار النهائي والتقرير الفني — {r.pair} · {r.tf}</span>
         <div className="flex-1" />
         <span className={`text-xs font-bold px-2 py-1 rounded-lg bg-white/5 border border-white/10 ${dirColor(r.bias.dir)}`}>التحيّز: {r.bias.label}</span>
         <span className={`text-sm font-black px-3 py-1 rounded-lg border ${act === "BUY" ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-300" : act === "SELL" ? "bg-red-500/15 border-red-400/50 text-red-300" : "bg-amber-500/10 border-amber-400/40 text-amber-200"}`}>
-          {act === "BUY" ? "🟢 شراء" : act === "SELL" ? "🔴 بيع" : "🟡 انتظار"}
+          {act === "BUY" ? (r.plan.pending ? "🟢 شراء معلّق (Buy Stop)" : "🟢 شراء") : act === "SELL" ? (r.plan.pending ? "🔴 بيع معلّق (Sell Stop)" : "🔴 بيع") : "🟡 انتظار"}
         </span>
         {r.plan.grade !== "—" && <span className={`text-xs font-black px-2 py-1 rounded-lg ${gradeCls}`} title="تقييم الصفقة حسب تلاقي العوامل">تقييم {r.plan.grade}</span>}
         {r.plan.grade !== "—" && <span className="text-[11px] text-white/60">تلاقي {r.plan.confluence}%</span>}
@@ -1126,7 +1136,7 @@ function ProReportCard({ r }: { r: ProReport }) {
           <tbody>
             {r.timeframes.map(t => (
               <tr key={t.tf} className="border-t border-white/5">
-                <td className="p-2 font-bold text-white/90">{t.tf}</td>
+                <td className="p-2 font-bold text-white/90">{t.role ? <span className="text-[10px] text-white/50 me-1">{t.role}</span> : null}{t.tf}</td>
                 <td className={`p-2 font-semibold ${t.trend === 1 ? "text-emerald-300" : t.trend === -1 ? "text-red-300" : "text-white/60"}`}>{trendIcon(t.trend)} {t.trendLabel} · {t.strength}</td>
                 <td className="p-2 text-white/70">{t.structure}</td>
                 <td className="p-2 text-white/60">{t.ema}</td>
@@ -1157,6 +1167,9 @@ function ProReportCard({ r }: { r: ProReport }) {
           <div>🔀 <b className="text-white/85">البنية:</b> <span className="text-white/70">{r.structure.event}</span></div>
           <div>📶 <b className="text-white/85">الزخم:</b> <span className="text-white/70">RSI {r.momentum.rsi.toFixed(0)} ({r.momentum.rsiZone})، MACD {r.momentum.macd}</span></div>
           {r.momentum.divergence && <div className="text-amber-200">⚠️ {r.momentum.divergence}</div>}
+          {(r.trendlines ?? []).map((tl, i) => (
+            <div key={`tl${i}`}>📐 <b className="text-white/85">{tl.label}:</b> <span className="text-white/70 tabular-nums">{f(tl.now)} ({tl.touches} لمسات{tl.broken ? `، كُسر قبل ${tl.brokeBarsAgo} شمعة` : ""})</span></div>
+          ))}
           <div>🌊 <b className="text-white/85">التقلب:</b> <span className="text-white/70">{r.volatility.regime} — ATR {f(r.volatility.atr)}{r.volatility.adrUsedPct !== null ? ` — قطع ${r.volatility.adrUsedPct}% من مداه اليومي` : ""}</span></div>
           {r.risks.map((x, i) => <div key={i} className="text-amber-200">⚠️ {x}</div>)}
         </div>
@@ -1168,8 +1181,8 @@ function ProReportCard({ r }: { r: ProReport }) {
 }
 
 // ─── Consensus Banner ─────────────────────────────────────────────────
-function ConsensusBanner({ results, news, verdict, decision }: { results: AnalysisResult[]; news: EconomicNewsItem[]; verdict?: TradingData["technicalVerdict"]; decision?: TradingData["decision"] }) {
-  const { available, buys, sells, holds, decision: dominant, note, avgConf } = aiFinalDecision(results, verdict, decision);
+function ConsensusBanner({ results, news, verdict, decision, pro }: { results: AnalysisResult[]; news: EconomicNewsItem[]; verdict?: TradingData["technicalVerdict"]; decision?: TradingData["decision"]; pro?: ProReport | null }) {
+  const { available, buys, sells, holds, decision: dominant, note, avgConf } = aiFinalDecision(results, verdict, decision, pro);
   const down = results.filter(r => !r.available || r.error);
   if (available.length === 0) {
     // Every model failed: say so plainly instead of showing nothing.
@@ -1709,7 +1722,7 @@ export default function TradingAnalysis() {
 
   const handleSendToTelegram = () => {
     if (!tradingData) return;
-    const { decision: dominant, avgConf } = aiFinalDecision(tradingData.results, tradingData.technicalVerdict, tradingData.decision);
+    const { decision: dominant, avgConf } = aiFinalDecision(tradingData.results, tradingData.technicalVerdict, tradingData.decision, tradingData.proReport);
 
     telegramMut.mutate({
       pair: tradingData.pair,
@@ -2039,7 +2052,7 @@ export default function TradingAnalysis() {
               )}
 
               {tradingData && !analyzeMutation.isPending && (
-                <ConsensusBanner results={tradingData.results} news={analysisNews} verdict={tradingData.technicalVerdict} decision={tradingData.decision} />
+                <ConsensusBanner results={tradingData.results} news={analysisNews} verdict={tradingData.technicalVerdict} decision={tradingData.decision} pro={tradingData.proReport} />
               )}
 
               {tradingData && !analyzeMutation.isPending && (

@@ -21,7 +21,8 @@ import { runRecentBacktest, winRate, netStakes, margin95, type BacktestResult } 
 import { runTechBacktest, techBacktestReport, TECH_DEFAULT_DAYS } from "../hayo/tech-backtest";
 import { decide, type TechDecision } from "../hayo/tech-decision";
 import { refreshCalibrations, runCalibration, calibReport, storedCalibration, activeCalibrations, CALIB_TFS, CALIB_PROFILES } from "../hayo/tech-calib";
-import { fmtR, FX_PROFILES } from "../hayo/fx-sim";
+import { fmtR, FX_PROFILES, fxSpread } from "../hayo/fx-sim";
+import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "../hayo/pro-analysis";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
 import { loadBotSetting, saveBotSetting } from "../hayo/db";
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "../hayo/meta-model";
@@ -421,6 +422,42 @@ async function withLivePrice<T extends { price: number; ATR: number }>(symbol: s
 /** Price to trade from: the live quote when available, else the last closed candle. */
 function tradePrice(d: any): number { return typeof d.livePrice === "number" && isFinite(d.livePrice) ? d.livePrice : d.price; }
 
+/**
+ * Professional top-down report for a MANUAL forex analysis (pro-analysis.ts):
+ * the adjacent higher frame (direction), the selected frame, the adjacent lower
+ * frame (entry timing) and daily bars for prior day / week levels — e.g. a 5m
+ * analysis reads 15m + 5m + 1m. Stored on `d.proReport`; binary mode is skipped.
+ */
+async function attachProReport(pair: string, tf: string, d: any, news: { impact: string; minutesUntil: number | null; currency: string; title: string }[] = []): Promise<void> {
+  if (d?.binary) return;
+  try {
+    const iv = TIMEFRAMES[tf]?.interval;
+    const adj = (iv && ADJACENT_TF[iv]) || { higher: null, lower: null };
+    const get = (interval: string | null, outputsize: number) => interval
+      ? fetchMarket(pair, { interval, outputsize, label: TF_LABEL[interval] ?? interval }).catch(() => null)
+      : Promise.resolve(null);
+    const [hi, lo, daily] = await Promise.all([get(adj.higher, 300), get(adj.lower, 300), iv === "1day" ? Promise.resolve(null) : get("1day", 30)]);
+    const bars = (x: any) => (Array.isArray(x?.candlesLong) ? x.candlesLong : Array.isArray(x?.candles) ? x.candles : [])
+      .map((c: any) => ({ t: c.time * 1000, open: c.open, high: c.high, low: c.low, close: c.close }))
+      .filter((b: any) => isFinite(b.t) && isFinite(b.close));
+    const hiB = bars(hi), loB = bars(lo), dB = bars(daily);
+    const high = news.filter(e => e.impact === "High" && e.minutesUntil !== null).sort((a, b) => Math.abs(a.minutesUntil!) - Math.abs(b.minutesUntil!))[0];
+    const m = high ? Math.abs(high.minutesUntil!) : Infinity;
+    d.proReport = buildProReport({
+      pair, tf: TF_LABEL[iv] ?? tf, decimals: PAIRS[pair]?.decimals ?? 5,
+      bars: (Array.isArray(d.candles) ? d.candles : []).map((c: any) => ({ t: c.time * 1000, open: c.open, high: c.high, low: c.low, close: c.close })),
+      higher: adj.higher && hiB.length >= 60 ? { tf: TF_LABEL[adj.higher] ?? adj.higher, bars: hiB } : null,
+      lower: adj.lower && loB.length >= 60 ? { tf: TF_LABEL[adj.lower] ?? adj.lower, bars: loB } : null,
+      daily: dB.length ? dB : null,
+      price: tradePrice(d),
+      news: high ? { danger: m <= 15, caution: m <= 60, label: `${high.currency} ${high.title} ${high.minutesUntil! >= 0 ? `بعد ${high.minutesUntil} د` : `منذ ${-high.minutesUntil!} د`}` } : undefined,
+      poorData: d.poorData ? `${d.qualityNote} — ${d.dataSource}` : null,
+      market24x7: pair === "BTCUSD" || pair === "ETHUSD",
+      spread: fxSpread(pair),
+    }) as ProReport;
+  } catch (e: any) { console.warn("[proReport] bot:", e?.message); }
+}
+
 /** "💰 price" line: live quote with its exact time, plus the last closed candle. */
 function priceLine(d: any): string {
   const t = (ms: number) => localAndUtc(ms);
@@ -734,7 +771,7 @@ ${d.strategies.map(s=>`• ${s.emoji} ${s.name}: ${s.signal==="BUY"?"🟢 BUY":s
 متوسط قوة الإشارة: ${avgStr}%
 
 🔍 الفلاتر (${d.filters.filter(f=>f.passed).length}/${d.filters.length} اجتازت):
-${d.filters.map(f=>`• ${f.emoji} ${f.name}: ${f.passed?"✅":"⚠️"} — ${f.desc}`).join("\n")}${newsContext}`;
+${d.filters.map(f=>`• ${f.emoji} ${f.name}: ${f.passed?"✅":"⚠️"} — ${f.desc}`).join("\n")}${newsContext}${(d as any).proReport ? `\n\n${proReportText((d as any).proReport)}` : ""}`;
 
   const sys = `أنت محلل أسواق مالية خبير متخصص في الفوركس والذهب والعملات الرقمية. ستحصل على تحليل شامل يتضمن مؤشرات تقنية + إشارات من ${d.strategies.length} استراتيجية + نتائج ${d.filters.length} فلاتر تأكيد${news.length>0?" + أخبار اقتصادية":""}.
 
@@ -746,6 +783,7 @@ ${d.filters.map(f=>`• ${f.emoji} ${f.name}: ${f.passed?"✅":"⚠️"} — ${f
 ${news.some(e=>e.impact==="High")?"5. 📰 هناك أخبار عالية التأثير قريبة → ارفع مستوى المخاطرة وقلّل الثقة.":""}
 6. 📐 المستويات: رقم واحد لكل حقل (لا نطاقات ولا نص). في الشراء: الوقف < الدخول < الهدف، وفي البيع العكس. الوقف لا يقل عن 1×ATR (ATR = ${d.fmt(d.ATR)}) والعائد:المخاطرة 1.5 على الأقل؛ إن تعذّر ذلك فأجب HOLD.
 7. إذا كانت الإشارات متعارضة فالجواب الصحيح HOLD — لا تختر اتجاهاً لمجرد وجود أغلبية ضئيلة.
+8. 📑 إذا وُجد "التقرير الفني الاحترافي للمنصة" (الإطار الأعلى + الحالي + الأدنى، البنية، خطوط الاتجاه، المستويات، الخطة): راجعه كمحلل أول — أكّد اتجاه خطته بنفس مستوياتها أو أعد HOLD مع السبب. لا تعطِ صفقة تصطدم بمستوى قوي أو خط اتجاه قريب أمامها.
 
 يجب أن ترد فقط بتنسيق JSON صحيح:
 {"signal":"BUY"|"SELL"|"HOLD","confidence":0-100,"reasoning":"تحليل 3-4 جمل يذكر الاستراتيجيات والفلاتر والأخبار","entryZone":"مستوى الدخول","stopLoss":"وقف الخسارة","takeProfit":"جني الأرباح","risk":"LOW"|"MEDIUM"|"HIGH"}
@@ -814,6 +852,59 @@ function sigIcon(s:"BUY"|"SELL"|"NEUTRAL") {
   return s==="BUY"?"🟢 شراء":s==="SELL"?"🔴 بيع":"🟡 محايد";
 }
 
+/**
+ * Manual forex analysis with a professional report: the FINAL DECISION first,
+ * then the top-down report (higher → selected → lower frame, structure,
+ * trendlines, levels, scenarios), then a header for the indicator details.
+ * Returns [] when there is no report (binary mode, auto-scans).
+ */
+function proTopLines(pair: string, d: any, aiResults: any[], news: NewsEvent[]): string[] {
+  const r: ProReport | undefined = d?.proReport;
+  if (!r || d?.binary) return [];
+  const rec = computeRecommendation(pair, d, aiResults, news);
+  const pl = r.plan, f = (v: number) => d.fmt(v);
+  const answered = aiResults.filter((x: any) => ["BUY", "SELL", "HOLD"].includes(x.signal));
+  const head = rec.dir === "BUY" ? (pl.pending ? "🟢 <b>شراء معلّق (Buy Stop)</b>" : "🟢 <b>شراء</b>")
+    : rec.dir === "SELL" ? (pl.pending ? "🔴 <b>بيع معلّق (Sell Stop)</b>" : "🔴 <b>بيع</b>") : "🟡 <b>انتظار — لا صفقة الآن</b>";
+  const out: string[] = [
+    ``,
+    `<b>━━ 🏁 القرار النهائي ${answered.length ? "(التقرير الفني + تأكيد AI)" : "(تحليل فني احترافي)"} ━━</b>`,
+    `${head}${pl.grade !== "—" ? ` | تقييم <b>${pl.grade}</b> · تلاقي ${pl.confluence}%` : ""}`,
+  ];
+  if (rec.dir === "HOLD") out.push(`⛔ <i>${escHtml(rec.blockers[0] ?? pl.entryLabel)}</i>`);
+  if (pl.sl !== null && pl.tps.length) {
+    if (rec.dir === "HOLD" && pl.action !== "WAIT") out.push(`<i>الخطة الفنية المقترحة (لم تُعتمد):</i>`);
+    out.push(`🎯 ${escHtml(pl.entryLabel)}`);
+    out.push(`🛑 وقف الخسارة <code>${f(pl.sl)}</code>`);
+    out.push(pl.tps.map((t, i) => `✅ TP${i + 1} <code>${f(t.price)}</code> (${t.rr.toFixed(1)}R)`).join(" | "));
+    out.push(`🚫 ${escHtml(pl.invalidation)}`);
+  } else if (rec.dir !== "HOLD") out.push(`🎯 ${escHtml(pl.entryLabel)}`);
+  if (pl.pros.length) out.push(`<b>مع:</b> ${pl.pros.slice(0, 5).map(escHtml).join(" • ")}`);
+  if (pl.cons.length) out.push(`<b>ضد:</b> ${pl.cons.slice(0, 5).map(escHtml).join(" • ")}`);
+  if (answered.length) {
+    const want = pl.action === "WAIT" ? null : pl.action;
+    const agree = want ? answered.filter((x: any) => x.signal === want).length : 0;
+    out.push(`🤖 AI: ${want ? `${agree}/${answered.length} يؤكد الخطة` : `الخطة انتظار — AI لا يفتح صفقة وحده`} (${answered.map((x: any) => `${x.icon ?? ""}${x.signal === "BUY" ? "🟢" : x.signal === "SELL" ? "🔴" : "🟡"}`).join(" ")})`);
+  }
+  out.push(`📝 <i>${escHtml(r.summary)}</i>`);
+  // ── the report ─────────────────────────────────────────────
+  out.push(``, `<b>━━ 📑 التقرير الفني: الأعلى ← الحالي ← الأدنى ━━</b>`);
+  for (const t of r.timeframes)
+    out.push(`${t.trend === 1 ? "📈" : t.trend === -1 ? "📉" : "↔️"} <b>${t.role ? `${t.role} ` : ""}${t.tf}</b>: ${t.trendLabel} ${t.strength} — ${escHtml(t.structure)} | RSI ${t.rsi.toFixed(0)} | ADX ${t.adx.toFixed(0)} | MACD ${t.macd}`);
+  out.push(`🏗️ ${escHtml(r.structure.phase)} — ${escHtml(r.structure.event)}`);
+  for (const tl of r.trendlines) out.push(`📐 ${escHtml(tl.label)}: الآن <code>${f(tl.now)}</code> (${tl.touches} لمسات${tl.broken ? `، كُسر قبل ${tl.brokeBarsAgo} شمعة` : ""})`);
+  const lv = (l: ProReport["supports"][number]) => `<code>${f(l.price)}</code> ${"★".repeat(l.strength)} ${escHtml(l.kinds.slice(0, 2).join("، "))}`;
+  if (r.resistances.length) out.push(`🔴 <b>مقاومات:</b> ${r.resistances.slice(0, 3).map(lv).join(" | ")}`);
+  if (r.supports.length) out.push(`🟢 <b>دعوم:</b> ${r.supports.slice(0, 3).map(lv).join(" | ")}`);
+  for (const [i, sc] of [r.primary, r.alternative].entries()) if (sc)
+    out.push(`${i === 0 ? "①" : "②"} <b>${escHtml(sc.title)}</b>: ${escHtml(sc.trigger)} → ${escHtml(sc.targets)} <i>(إلغاء: ${escHtml(sc.invalidation)})</i>`);
+  out.push(`🌊 ${r.volatility.regime} — ATR <code>${f(r.volatility.atr)}</code>${r.volatility.adrUsedPct !== null ? ` — قطع ${r.volatility.adrUsedPct}% من مداه اليومي` : ""}`);
+  for (const x of r.risks) out.push(`⚠️ ${escHtml(x)}`);
+  out.push(`<i>التقييم A/B/C = تلاقي العوامل، وليس احتمال ربح مضموناً. مخاطرة 1–2% من الرصيد.</i>`);
+  out.push(``, `<b>━━ 🔬 التفاصيل: المؤشرات والاستراتيجيات ━━</b>`);
+  return out;
+}
+
 function buildQuickMsg(pair: string, tf: string, d: Awaited<ReturnType<typeof fetchMarket>>, news: NewsEvent[] = [], journalLine = "", header = "") {
   const p = PAIRS[pair];
   const buys  = d.strategies.filter(s=>s.signal==="BUY").length;
@@ -825,6 +916,7 @@ function buildQuickMsg(pair: string, tf: string, d: Awaited<ReturnType<typeof fe
     `${p.flag} <b>${p.label}</b> | <code>${tf}</code>`,
     priceLine(d),
     dataLine(d),
+    ...proTopLines(pair, d, [], news),
     ``,
     `<b>━━ 📊 المؤشرات ━━</b>`,
     `RSI <code>${d.RSI.toFixed(1)}</code> ${d.RSI<30?"🔴 ذروة بيع":d.RSI>70?"🟢 ذروة شراء":"⚪ محايد"}`,
@@ -1000,7 +1092,8 @@ interface Recommendation {
   dir: "BUY" | "SELL" | "HOLD";
   conf: number;
   entry: number; sl: number; tp: number; rr: number;
-  levelsFrom: "AI" | "ATR" | "";
+  levelsFrom: "AI" | "ATR" | "PRO" | "";
+  pro?: ProReport;                      // professional report that produced this decision (manual forex analysis)
   reasons: string[];
   blockers: string[];
   tech?: TechVerdict;
@@ -1148,6 +1241,26 @@ export function computeRecommendation(
     else if (votes.length) { expiry = votes[Math.floor((votes.length - 1) / 2)]; expiryFrom = "AI"; }
     else { const adx = d.ADX?.adx ?? 20; expiry = adx >= 30 ? 10 : adx >= 25 ? 7 : adx >= 20 ? 5 : 3; expiryFrom = "ADX"; }
   }
+  // Manual forex analysis: the professional top-down report IS the final decision;
+  // AI models (when asked) confirm it or veto it.
+  const pro: ProReport | undefined = (d as any).proReport;
+  if (pro && !binary) {
+    const pl = pro.plan;
+    let pdir: "BUY" | "SELL" | "HOLD" = pl.action === "WAIT" ? "HOLD" : pl.action;
+    const pblock = [...pl.blockers];
+    if (pdir !== "HOLD" && ai.answered > 0) {
+      const agree = aiResults.filter((r: any) => r.signal === pdir).length;
+      if (ai.answered < MIN_AI_ANSWERS) { pblock.push(`استجاب ${ai.answered} نموذج AI فقط — التأكيد يحتاج ${MIN_AI_ANSWERS}`); pdir = "HOLD"; }
+      else if (agree * 2 < ai.answered) { pblock.push(`نماذج AI لم تؤكد الخطة (${agree}/${ai.answered} يؤيد)`); pdir = "HOLD"; }
+    }
+    const tpP = (pl.tps[1] ?? pl.tps[0])?.price;
+    return {
+      decision, pro, dir: pdir, conf: pl.confluence,
+      entry: pl.entryFrom ?? tradePrice(d), sl: pl.sl ?? NaN, tp: tpP ?? NaN,
+      rr: pl.sl !== null && tpP !== undefined && pl.entryFrom !== null ? Math.abs(tpP - pl.entryFrom) / Math.abs(pl.entryFrom - pl.sl) : NaN,
+      levelsFrom: "PRO", reasons: [pro.summary], blockers: pdir === "HOLD" ? pblock : [], costPct, tech,
+    };
+  }
   return { decision, dir, conf, entry, sl, tp, rr, levelsFrom, reasons, blockers, costPct, expiry, expiryFrom, tech };
 }
 
@@ -1158,6 +1271,7 @@ function buildRecommendation(
   news: NewsEvent[] = [],
 ): string[] {
   const rec = computeRecommendation(pair, d, aiResults, news);
+  if (rec.pro) return [``, `<i>⬆️ القرار النهائي في أعلى الرسالة.</i>`];
   const dirLabel = rec.dir === "BUY" ? "🟢 <b>شراء</b>" : rec.dir === "SELL" ? "🔴 <b>بيع</b>" : "🟡 <b>انتظار</b>";
   const out = [
     ``,
@@ -1442,6 +1556,7 @@ function buildAIMsg(
     `${p.flag} <b>تحليل AI كامل — ${p.label}</b> | <code>${tf}</code>`,
     priceLine(d),
     dataLine(d),
+    ...proTopLines(pair, d, aiResults, news),
     ``,
     `<b>━━ 📊 المؤشرات ━━</b>`,
     `RSI <code>${d.RSI.toFixed(1)}</code> ${d.RSI<30?"🔴 ذروة بيع":d.RSI>70?"🟢 ذروة شراء":"⚪"} | MACD ${d.MACD.macd>d.MACD.signal?"✅ صاعد":"❌ هابط"}`,
@@ -3743,6 +3858,7 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
         if (type === "quick") {
           const [news, htfBias] = await Promise.all([fetchEconomicNews(pair), computeHtfBias(pair, tf)]);
           (marketData as any).htfBias = htfBias;
+          await attachProReport(pair, tf, marketData, news);
           await journalRecommendation(pair, TIMEFRAMES[tf].interval, computeRecommendation(pair, marketData, [], news), "tg-manual-tech");
           await deliverLong(bot, chatId, buildQuickMsg(pair, tf, marketData, news, await journalStatsLine()), {
             editMessageId: loadMsgId, replyMarkup: afterResultKeyboard(),
@@ -3754,6 +3870,7 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
           );
           const [news, chart, htfBias] = await Promise.all([fetchEconomicNews(pair), renderPairChart(pair, tf, marketData), computeHtfBias(pair, tf)]);
           (marketData as any).htfBias = htfBias;
+          await attachProReport(pair, tf, marketData, news);
           const aiResults = await runAI(pair, tf, marketData, news, chart, htfBias);
           await journalRecommendation(pair, TIMEFRAMES[tf].interval, computeRecommendation(pair, marketData, aiResults, news), "tg-manual");
           await deliverLong(bot, chatId, buildAIMsg(pair, tf, marketData, aiResults, false, news, htfBias, await journalStatsLine()), {

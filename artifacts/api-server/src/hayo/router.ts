@@ -15,7 +15,8 @@ import {
 } from "./market-analysis";
 import { technicalVerdict as unifiedVerdict } from "./tech-verdict";
 import { decide, type TechDecision } from "./tech-decision";
-import { buildProReport, proReportText, type ProReport } from "./pro-analysis";
+import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "./pro-analysis";
+import { fxSpread } from "./fx-sim";
 import { refreshCalibrations } from "./tech-calib";
 
 // Spread cost (as % of a 1.5×ATR stop) above which a trade is not worth taking:
@@ -4238,19 +4239,21 @@ ${scanSummary}
         // adds top-down context on top of it; all timeframes remain available).
         const htfMap: Record<string, string> = { "1min": "15min", "5min": "1h", "15min": "4h", "30min": "4h", "1h": "1day", "4h": "1day", "1day": "1week" };
         const htfInterval = htfMap[input.timeframe] || "4h";
-        // A second, higher frame for the top-down professional report.
-        const htf2Map: Record<string, string | null> = { "1min": "1h", "5min": "4h", "15min": "1day", "30min": "1day", "1h": "1week", "4h": "1week", "1day": null };
-        const htf2Interval = htf2Map[input.timeframe] ?? null;
+        // Top-down professional report: the adjacent HIGHER frame (direction), the
+        // selected frame, and the adjacent LOWER frame (entry timing), plus daily
+        // bars for prior day / week levels. e.g. 5m → 15m + 5m + 1m.
+        const adj = ADJACENT_TF[input.timeframe] ?? { higher: null, lower: null };
+        const tdSeries = (iv: string, n: number) => fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${iv}&outputsize=${n}&apikey=__API_KEY__`).catch(() => null);
 
         // Fetch OHLCV + Economic News + Higher-TF in parallel
-        const [tdRes, newsRes, htfRes, htf2Res] = await Promise.allSettled([
+        const [tdRes, newsRes, htfRes, adjHiRes, adjLoRes, dailyRes] = await Promise.allSettled([
           fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${input.timeframe}&outputsize=${input.timeframe === "1min" || input.timeframe === "5min" ? 900 : 450}&apikey=__API_KEY__`),
           fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.json",
             { signal: AbortSignal.timeout(8000) }).then(r => r.json()).catch(() => []),
-          fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htfInterval}&outputsize=300&apikey=__API_KEY__`).catch(() => null),
-          htf2Interval
-            ? fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htf2Interval}&outputsize=300&apikey=__API_KEY__`).catch(() => null)
-            : Promise.resolve(null),
+          fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htfInterval}&outputsize=60&apikey=__API_KEY__`).catch(() => null),
+          adj.higher ? tdSeries(adj.higher, 300) : Promise.resolve(null),
+          adj.lower ? tdSeries(adj.lower, 300) : Promise.resolve(null),
+          input.timeframe === "1day" ? Promise.resolve(null) : tdSeries("1day", 30),
         ]);
 
         if (tdRes.status === "rejected") {
@@ -4502,17 +4505,18 @@ ${scanSummary}
           const toEv = (vals: any[] | undefined) => (Array.isArray(vals) ? [...vals].reverse() : [])
             .map((c: any) => ({ t: toUtcMs(String(c.datetime)), open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
             .filter(b => isFinite(b.t) && isFinite(b.close) && isFinite(b.high) && isFinite(b.low));
-          const h1 = htfRes.status === "fulfilled" ? toEv((htfRes.value as any)?.values) : [];
-          const h2 = htf2Res.status === "fulfilled" ? toEv((htf2Res.value as any)?.values) : [];
-          const label = (iv: string) => ({ "1min": "1m", "5min": "5m", "15min": "15m", "30min": "30m", "1h": "1h", "4h": "4h", "1day": "1D", "1week": "1W" } as Record<string, string>)[iv] ?? iv;
+          const hiB = adjHiRes.status === "fulfilled" ? toEv((adjHiRes.value as any)?.values) : [];
+          const loB = adjLoRes.status === "fulfilled" ? toEv((adjLoRes.value as any)?.values) : [];
+          const dB = dailyRes.status === "fulfilled" ? toEv((dailyRes.value as any)?.values) : [];
+          const label = (iv: string) => TF_LABEL[iv] ?? iv;
           proReport = buildProReport({
             pair: input.pair, tf: label(input.timeframe), decimals,
             bars: candles.map(c => ({ t: toUtcMs(String(c.datetime)), open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
               .filter(b => isFinite(b.t) && isFinite(b.close)),
-            htf: [
-              ...(h1.length >= 60 ? [{ tf: label(htfInterval), bars: h1 }] : []),
-              ...(htf2Interval && h2.length >= 60 ? [{ tf: label(htf2Interval), bars: h2 }] : []),
-            ],
+            higher: adj.higher && hiB.length >= 60 ? { tf: label(adj.higher), bars: hiB } : null,
+            lower: adj.lower && loB.length >= 60 ? { tf: label(adj.lower), bars: loB } : null,
+            daily: dB.length ? dB : null,
+            spread: fxSpread(input.pair),
             price: currentPrice,
             news: { danger: newsRisk.dangerZone, caution: newsRisk.cautionZone, label: newsRisk.label },
             poorData: dataQuality && !dataQuality.usable ? dataQuality.note : null,
