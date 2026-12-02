@@ -250,10 +250,12 @@ async function evaluateSignalJournal(): Promise<void> {
       // breaks"): it counts ONLY once price reaches the entry. Price reaching the
       // stop first, or no fill within `fillbars` candles, cancels it (expired —
       // not a win or a loss). The fill candle itself is checked for the stop.
-      const pend = String(s.note ?? "").match(/pending:1(?:;fillbars:(\d+))?/);
+      // "pending:1" = stop order beyond a level; "pending:limit" = limit order on a pullback.
+      const pend = String(s.note ?? "").match(/pending:(1|limit)(?:;fillbars:(\d+))?/);
       if (pend) {
-        const fillBars = Number(pend[1] ?? 12), tfMs = TF_MS[timeframe] ?? 36e5;
-        const fillAt = after.findIndex(c => (isBuy ? c.high >= entry : c.low <= entry));
+        const isLimit = pend[1] === "limit";
+        const fillBars = Number(pend[2] ?? 12), tfMs = TF_MS[timeframe] ?? 36e5;
+        const fillAt = after.findIndex(c => (isLimit ? (isBuy ? c.low <= entry : c.high >= entry) : (isBuy ? c.high >= entry : c.low <= entry)));
         const stopFirst = after.findIndex(c => (isBuy ? c.low <= sl : c.high >= sl));
         if (fillAt < 0) {
           if ((stopFirst >= 0) || now - created > fillBars * tfMs) await closeSignalJournal(s.id, "expired", null, null).catch(() => {});

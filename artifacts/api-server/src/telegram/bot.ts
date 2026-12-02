@@ -866,8 +866,9 @@ function proTopLines(pair: string, d: any, aiResults: any[], news: NewsEvent[]):
   const rec = computeRecommendation(pair, d, aiResults, news);
   const pl = r.plan, f = (v: number) => d.fmt(v);
   const answered = aiResults.filter((x: any) => ["BUY", "SELL", "HOLD"].includes(x.signal));
-  const head = rec.dir === "BUY" ? (pl.pending ? "🟢 <b>شراء معلّق (Buy Stop)</b>" : "🟢 <b>شراء</b>")
-    : rec.dir === "SELL" ? (pl.pending ? "🔴 <b>بيع معلّق (Sell Stop)</b>" : "🔴 <b>بيع</b>") : "🟡 <b>انتظار — لا صفقة الآن</b>";
+  const lim = pl.entryType === "pullback";
+  const head = rec.dir === "BUY" ? (pl.pending ? "🟢 <b>شراء معلّق (Buy Stop)</b>" : lim ? "🟢 <b>شراء عند الارتداد (Buy Limit)</b>" : "🟢 <b>شراء</b>")
+    : rec.dir === "SELL" ? (pl.pending ? "🔴 <b>بيع معلّق (Sell Stop)</b>" : lim ? "🔴 <b>بيع عند الارتداد (Sell Limit)</b>" : "🔴 <b>بيع</b>") : "🟡 <b>انتظار — لا صفقة الآن</b>";
   const out: string[] = [
     ``,
     `<b>━━ 🏁 القرار النهائي ${answered.length ? "(التقرير الفني + تأكيد AI)" : "(تحليل فني احترافي)"} ━━</b>`,
@@ -1423,8 +1424,11 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
   const onlySpread = pl.blockers.length > 0 && pl.blockers.every(b => b.startsWith("السبريد"));
   const gradeOk = grades.includes(pl.grade);
   let forexOk = !!side && pl.action !== "WAIT" && gradeOk;
-  let binaryOk = !!side && !pl.pending && gradeOk && (pl.action !== "WAIT" || onlySpread);
-  const binWhy = !side ? "لا تحيّز واضح" : pl.pending ? "مستوى قوي أمام السعر — لا دخول فوري" : !gradeOk ? `تقييم ${pl.grade}` : (pl.blockers.find(b => !b.startsWith("السبريد")) ?? "");
+  // binary needs an entry NOW: not a stop beyond a level (pending), not a wait for a pullback
+  const immediate = pl.entryType === "market" || pl.entryType === "range";
+  let binaryOk = !!side && immediate && gradeOk && (pl.action !== "WAIT" || onlySpread);
+  const binWhy = !side ? "لا تحيّز واضح" : pl.pending ? "مستوى قوي أمام السعر — لا دخول فوري"
+    : pl.entryType === "pullback" ? `السعر ممتد — انتظر ارتداداً إلى ${pl.entryFrom !== null ? d.fmt(pl.entryFrom) : "المتوسط"}` : !gradeOk ? `تقييم ${pl.grade}` : (pl.blockers.find(b => !b.startsWith("السبريد")) ?? "");
   const fxWhy = !side ? "لا تحيّز واضح" : !gradeOk ? `تقييم ${pl.grade}` : (pl.blockers[0] ?? "");
   if (!forexOk && !binaryOk) {
     summary.lines.push(`➖ ${label}: ${escHtml(pl.blockers[0] ?? (pl.grade === "—" ? (pl.cons[0] ?? "لا تلاقٍ كافٍ") : `تقييم ${pl.grade}${pl.pending ? " (أمر معلّق)" : ""} أقل من المطلوب`))}`);
@@ -1448,7 +1452,9 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
   const n = autoConfig.binaryExpiry > 0 ? autoConfig.binaryExpiry : adx >= 30 ? 10 : adx >= 25 ? 7 : adx >= 20 ? 5 : 3;
   const tfs = pr.timeframes.map(t => `${t.tf} ${t.trend === 1 ? "📈" : t.trend === -1 ? "📉" : "↔️"}`).join(" · ");
   const fxLine = forexOk && pl.sl !== null
-    ? `💱 <b>فوركس:</b> ${pl.pending ? `${isBuy ? "شراء" : "بيع"} معلّق عند <code>${f(pl.entryFrom!)}</code> بعد إغلاق خلف المستوى` : `دخول <code>${f(pl.entryFrom!)}</code>`} | وقف <code>${f(pl.sl)}</code> | أهداف ${pl.tps.map(t => `<code>${f(t.price)}</code>`).join(" / ")}`
+    ? `💱 <b>فوركس:</b> ${pl.pending ? `${isBuy ? "Buy Stop" : "Sell Stop"} عند <code>${f(pl.entryFrom!)}</code> بعد إغلاق خلف المستوى`
+        : pl.entryType === "pullback" ? `${isBuy ? "Buy Limit" : "Sell Limit"} عند الارتداد إلى <code>${f(pl.entryFrom!)}</code>`
+        : `دخول الآن <code>${f(pl.entryFrom!)}</code>`} | وقف <code>${f(pl.sl)}</code> | أهداف ${pl.tps.map(t => `<code>${f(t.price)}</code>`).join(" / ")}`
     : `💱 فوركس: لا — ${escHtml(fxWhy || "غير مؤهلة")}`;
   const binLine = binaryOk
     ? `🎰 <b>ثنائي:</b> ${isBuy ? "CALL" : "PUT"} الآن — <b>${n} ${n === 1 ? "شمعة" : "شموع"}</b> (${n * tfMin} د)`
@@ -1478,7 +1484,7 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
     const tp = (pl.tps[1] ?? pl.tps[0])?.price ?? NaN;
     const rf: Recommendation = { pro: pr, dir: side!, conf: pl.confluence, entry: pl.entryFrom ?? px, sl: pl.sl, tp, rr: NaN, levelsFrom: "PRO", reasons: [pr.summary], blockers: [], costPct: null };
     await journalRecommendation(pair, TIMEFRAMES[tf].interval, rf, o.useAI ? "tg-pro-auto-ai" : "tg-pro-auto");
-    if (!pl.pending) enqueueEaSignal({ pair, dir: side!, entry: rf.entry, sl: pl.sl, source: `PRO ${pl.grade} ${tf}` }).catch(err => console.warn("[EA] enqueue failed:", err?.message));
+    if (immediate) enqueueEaSignal({ pair, dir: side!, entry: rf.entry, sl: pl.sl, source: `PRO ${pl.grade} ${tf}` }).catch(err => console.warn("[EA] enqueue failed:", err?.message));
   }
   try { enqueueEaMark({ pair, dir: side!, price: px, kind: binaryOk ? "binary" : "forex", candles: binaryOk ? n : 0 }); } catch { /* draw-only */ }
   summary.sent++;
@@ -1593,7 +1599,7 @@ async function journalRecommendation(pair: string, interval: string, rec: Recomm
   if (rec.pro && rec.levelsFrom === "PRO") {
     source = source.startsWith("tg-pro") ? source : source === "tg-manual" ? "tg-pro-ai" : source === "tg-manual-tech" ? "tg-pro" : source;
     const pl = rec.pro.plan;
-    extraNote = `engine:pro:v1;grade:${pl.grade};conf:${pl.confluence}${pl.pending ? ";pending:1;fillbars:12" : ""}`;
+    extraNote = `engine:pro:v1;grade:${pl.grade};conf:${pl.confluence}${pl.pending ? ";pending:1;fillbars:12" : pl.entryType === "pullback" ? ";pending:limit;fillbars:12" : ""}`;
   }
   const isBinary = source === "tg-pro-bin" || source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-fusion" || source === "tg-tech" || source === "tg-conv-bin" || source === "tg-conv-shadow";
   if (rec.dir === "HOLD" || !isFinite(rec.entry) || (!isBinary && !isFinite(rec.sl))) return null;
