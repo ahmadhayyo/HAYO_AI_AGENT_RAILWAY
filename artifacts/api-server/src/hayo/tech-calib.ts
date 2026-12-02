@@ -40,6 +40,10 @@ export interface FxOos {
   trades: number; win: number; wr: number; meanR: number; sdR: number; loR: number; loRc: number; pf: number; maxDD: number;
   randomP: number; brier: number; brierBase: number; from: number; to: number; pairs: string[];
   byPair: Record<string, { n: number; meanR: number }>;
+  /** a training threshold with enough trades existed; its training mean R; the always-trade training mean R */
+  edgeFound?: boolean; trainBestR?: number | null; trainAllR?: number;
+  /** out-of-sample: the model's preferred side on every bar, no threshold (context only, never activates) */
+  diag?: { trades: number; wr: number; meanR: number; loR: number; pf: number; maxDD: number; randomP: number };
 }
 export interface TechCalib {
   tf: string; profile: string; sl: number; tp: number; maxBars: number;
@@ -165,24 +169,30 @@ export async function runCalibration(opts: {
   };
   // entry threshold on expected R — chosen on TRAIN only (best realised mean R, ≥ 3% of bars traded)
   const trainSide = train.map(r => side(r.x));
-  let edge = 0.1, best = -Infinity;
+  let edge = 0.1, best = -Infinity, edgeFound = false;
   for (const e of [0, 0.03, 0.05, 0.08, 0.1, 0.15, 0.2, 0.3]) {
     let s = 0, n = 0;
     trainSide.forEach((q, k) => { if (q.ev < e) return; n++; s += q.dir === 1 ? train[k].rL : train[k].rS; });
     if (n < train.length * 0.03) continue;
-    if (s / n > best) { best = s / n; edge = e; }
+    if (s / n > best) { best = s / n; edge = e; edgeFound = true; }
   }
+  // the model's best side on EVERY training bar (no threshold) — reported for context
+  const trainAllR = trainSide.reduce((a, q, k) => a + (q.dir === 1 ? train[k].rL : train[k].rS), 0) / train.length;
   // out-of-sample: non-overlapping trades per pair, merged chronologically
   const trades: { t: number; R: number; ls: [number, number]; code: string }[] = [];
+  // diagnostic: the model's preferred side on every bar (non-overlapping), no threshold —
+  // shows what the model is worth when the threshold lets (almost) nothing through
+  const diag: { t: number; R: number; ls: [number, number] }[] = [];
   let brier = 0, base = 0, nb = 0, tFrom = Infinity, tTo = 0;
   const baseL = train.filter(r => r.rL > 0).length / train.length, baseS = train.filter(r => r.rS > 0).length / train.length;
   for (const d of data) {
-    let busyT = -Infinity;
+    let busyT = -Infinity, busyD = -Infinity;
     for (const r of d.rows) {
       if (r.t < cutT) continue;
       const q = side(r.x);
       const yL = r.rL > 0 ? 1 : 0, yS = r.rS > 0 ? 1 : 0;
       brier += (q.pL - yL) ** 2 + (q.pS - yS) ** 2; base += (baseL - yL) ** 2 + (baseS - yS) ** 2; nb += 2;
+      if (r.t > busyD) { busyD = r.exitT; diag.push({ t: r.t, R: q.dir === 1 ? r.rL : r.rS, ls: [r.rL, r.rS] }); }
       if (r.t <= busyT || q.ev < edge) continue;
       busyT = r.exitT;
       trades.push({ t: r.t, R: q.dir === 1 ? r.rL : r.rS, ls: [r.rL, r.rS], code: d.code });
@@ -190,6 +200,7 @@ export async function runCalibration(opts: {
     }
   }
   trades.sort((a, b) => a.t - b.t);
+  diag.sort((a, b) => a.t - b.t);
   // Multiple-testing correction across ALL cells: every calibration run in the
   // last 30 days is another try at a lucky result → alpha = 0.05 / runs.
   let attempts = 20;
@@ -206,9 +217,14 @@ export async function runCalibration(opts: {
   const st: RStats = rStats(rs), stc = rStats(rs, alpha);
   const mean = st.mean;
   const rp = randomDirP(trades.map(t => t.ls), mean) ?? 1;
+  const ds = rStats(diag.map(t => t.R));
+  const diagOut = { trades: ds.n, wr: ds.wr, meanR: ds.mean, loR: ds.lo, pf: ds.pf, maxDD: ds.maxDD, randomP: randomDirP(diag.map(t => t.ls), ds.mean) ?? 1 };
   const byPair: Record<string, { n: number; meanR: number }> = {};
   for (const t of trades) { const b = (byPair[t.code] ??= { n: 0, meanR: 0 }); b.meanR = (b.meanR * b.n + t.R) / (b.n + 1); b.n++; }
   const reasons: string[] = [];
+  if (!edgeFound || best <= 0) reasons.push(!edgeFound
+    ? `لا توجد عتبة دخول في التدريب يتجاوز عندها العائد المتوقع الصفر على ≥3% من الشموع — النموذج لا يرى صفقات مربحة بعد السبريد`
+    : `أفضل عتبة في التدريب نفسه عائدها ${fmtR(best)} ≤ 0 — لا ربح حتى داخل العينة`);
   if (st.n < MIN_TRADES) reasons.push(`صفقات خارج العينة ${st.n} < ${MIN_TRADES}`);
   if (!(stc.lo > 0)) reasons.push(`الحد الأدنى لمتوسط العائد (بعد تصحيح ${attempts} محاولة) ${fmtR(stc.lo)} ≤ 0 بعد السبريد`);
   if (rp >= alpha) reasons.push(`لا يختلف بما يكفي عن اختيار شراء/بيع عشوائي (p=${rp.toFixed(3)} ≥ ${alpha.toFixed(3)})`);
@@ -217,7 +233,7 @@ export async function runCalibration(opts: {
     tf, profile: prof.id, sl: prof.sl, tp: prof.tp, maxBars: prof.maxBars,
     active: reasons.length === 0, edge, long, short, at: Date.now(), attempts,
     oos: { trades: st.n, win: st.win, wr: st.wr, meanR: st.mean, sdR: st.sd, loR: st.lo, loRc: stc.lo, pf: st.pf, maxDD: st.maxDD,
-      randomP: rp, brier: nb ? brier / nb : 1, brierBase: nb ? base / nb : 1, from: tFrom, to: tTo, pairs: data.map(d => d.code), byPair },
+      randomP: rp, edgeFound, trainBestR: isFinite(best) ? best : null, trainAllR, diag: diagOut, brier: nb ? brier / nb : 1, brierBase: nb ? base / nb : 1, from: tFrom, to: tTo, pairs: data.map(d => d.code), byPair },
     reasons,
   };
   if (opts.save !== false) { await saveBotSetting(key(tf, prof.id), calib); cache.set(key(tf, prof.id), calib); }
@@ -236,7 +252,10 @@ export function calibReport(c: TechCalib): string {
     `• نسبة الفوز ${(o.wr * 100).toFixed(1)}% | معامل الربح ${isFinite(o.pf) ? o.pf.toFixed(2) : "∞"} | أقصى تراجع ${o.maxDD.toFixed(1)}R | المجموع ${fmtR(o.meanR * o.trades, 1)}`,
     `• مقابل شراء/بيع عشوائي على نفس الصفقات: p=${o.randomP.toFixed(3)} | Brier ${o.brier.toFixed(4)} مقابل ${o.brierBase.toFixed(4)}`,
     pairs ? `• حسب الزوج: ${pairs}` : "",
-    `عتبة الدخول (من التدريب فقط): عائد متوقع ≥ ${fmtR(c.edge)}`,
+    o.edgeFound === false
+      ? `عتبة الدخول: <b>لا توجد عتبة مربحة في التدريب</b> (لم يتوقع النموذج عائداً موجباً على 3% من الشموع على الأقل) — لذلك صفقات العتبة ${o.trades}`
+      : `عتبة الدخول (من التدريب فقط): عائد متوقع ≥ ${fmtR(c.edge)}${o.trainBestR != null ? ` (عائدها في التدريب ${fmtR(o.trainBestR)})` : ""}`,
+    o.diag ? `🔍 <b>للتشخيص فقط</b> — لو دخل النموذج كل شمعة بجانبه المفضّل (بلا عتبة، خارج العينة): ${o.diag.trades ? `متوسط ${fmtR(o.diag.meanR)} (الحد الأدنى ${fmtR(o.diag.loR)}) | فوز ${(o.diag.wr * 100).toFixed(1)}% | PF ${isFinite(o.diag.pf) ? o.diag.pf.toFixed(2) : "∞"} | DD ${o.diag.maxDD.toFixed(1)}R | n=${o.diag.trades} | مقابل العشوائي p=${o.diag.randomP.toFixed(3)}` : "لا صفقات"}${o.trainAllR !== undefined ? ` | في التدريب ${fmtR(o.trainAllR)}` : ""}` : "",
     c.active ? `✅ <b>مُفعَّل لمدة 30 يوماً</b> — يُستخدم في القرار ويُعرض بنتيجته المقاسة. أعد المعايرة شهرياً.` : `⛔ <b>غير مُفعَّل</b>: ${c.reasons.join("؛ ")}`,
   ].filter(Boolean).join("\n");
 }
