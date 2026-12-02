@@ -305,8 +305,9 @@ export function buildProReport(inp: {
   const toLevel = (z: { p: number; w: number; kinds: Set<string> }): Level => ({
     price: z.p, kinds: [...z.kinds].slice(0, 4), strength: z.w >= 5 ? 3 : z.w >= 2.5 ? 2 : 1, distAtr: Math.abs(z.p - price) / atr,
   });
-  const resistances = zones.filter(z => z.p > price + 0.1 * atr && z.w >= 1).sort((a, c) => a.p - c.p).slice(0, 5).map(toLevel);
-  const supports = zones.filter(z => z.p < price - 0.1 * atr && z.w >= 1).sort((a, c) => c.p - a.p).slice(0, 5).map(toLevel);
+  // levels AT the price are the most important ones — never dropped: above or equal → resistance, below → support
+  const resistances = zones.filter(z => z.p >= price && z.w >= 1).sort((a, c) => a.p - c.p).slice(0, 5).map(toLevel);
+  const supports = zones.filter(z => z.p < price && z.w >= 1).sort((a, c) => c.p - a.p).slice(0, 5).map(toLevel);
 
   // ── Bias (top-down) ────────────────────────────────────────────────
   // top-down: higher frame = direction (40%), current frame (35%), its structure
@@ -342,7 +343,7 @@ export function buildProReport(inp: {
     if (near) {
       entryType = "breakout";
       entry = near.price + d * 0.15 * atr; entryFrom = entry; entryTo = entry + d * 0.2 * atr;
-      entryLabel = `${d === 1 ? "مقاومة" : "دعم"}${isStrong(near) ? " قوي" : ""} أمام السعر عند ${f(near.price)} (${near.kinds.slice(0, 2).join("، ")}) — لا دخول قبل ${d === 1 ? "اختراقه وإغلاق شمعة فوقه" : "كسره وإغلاق شمعة تحته"}؛ أمر معلّق ${d === 1 ? "Buy Stop" : "Sell Stop"} قرب ${f(entry)}`;
+      entryLabel = `${d === 1 ? (isStrong(near) ? "مقاومة قوية" : "مقاومة") : (isStrong(near) ? "دعم قوي" : "دعم")} أمام السعر عند ${f(near.price)} (${near.kinds.slice(0, 2).join("، ")}) — لا دخول قبل ${d === 1 ? "اختراقه وإغلاق شمعة فوقه" : "كسره وإغلاق شمعة تحته"}؛ أمر معلّق ${d === 1 ? "Buy Stop" : "Sell Stop"} قرب ${f(entry)}`;
     } else if (d * stretch > 1.2) {
       entryType = "pullback";
       const zoneP = favor[0] && Math.abs(favor[0].price - price) <= 2.5 * atr ? (d === 1 ? Math.max(favor[0].price, e20 - 0.2 * atr) : Math.min(favor[0].price, e20 + 0.2 * atr)) : e20;
@@ -350,7 +351,10 @@ export function buildProReport(inp: {
       entryLabel = `السعر ممتد ${Math.abs(stretch).toFixed(1)} ATR عن متوسطه — انتظر ارتداداً إلى منطقة ${f(Math.min(entryFrom, entryTo))}–${f(Math.max(entryFrom, entryTo))}`;
     }
     // structural stop: beyond the nearest level / swing behind the entry
-    const behind = favor.filter(l => d * (entry - l.price) > 0.3 * atr)[0];
+    // stop behind STRUCTURE: the strongest level behind the entry within 2 ATR (★★★, then ★★), else the nearest
+    const behindAll = favor.filter(l => d * (entry - l.price) > 0.3 * atr);
+    const within2 = behindAll.filter(l => d * (entry - l.price) <= 2 * atr);
+    const behind = within2.find(l => l.strength === 3) ?? within2.find(l => l.strength >= 2) ?? behindAll[0];
     const swing = d === 1 ? lo.filter(s => s.p < entry - 0.3 * atr).slice(-1)[0]?.p : hi.filter(s => s.p > entry + 0.3 * atr).slice(-1)[0]?.p;
     const struct = behind ? behind.price : swing;
     let sl = struct !== undefined ? struct - d * 0.25 * atr : entry - d * 1.5 * atr;
@@ -400,8 +404,8 @@ export function buildProReport(inp: {
     }
     // a strong level / trendline between the entry and TP1 can stop the move first
     const wall2 = against.find(l => isStrong(l) && l !== near && d * (l.price - entry) > 0.1 * atr && d * (l.price - tp1) < 0);
-    if (wall2) cons.push(`${d === 1 ? "مقاومة" : "دعم"} قوي عند ${f(wall2.price)} (${wall2.kinds.slice(0, 2).join("، ")}) قبل الهدف الأول — قد يوقف الحركة؛ خذ جزءاً من الربح عنده`);
-    if (costPct !== null && costPct >= (inp.costBlockPct ?? 60)) planBlockers.push(`السبريد ≈ ${costPct.toFixed(0)}% من وقف الخسارة على ${tf} — الصفقة تبدأ بخسارة كبيرة؛ استخدم فريماً أعلى`);
+    if (wall2) cons.push(`${d === 1 ? "مقاومة قوية" : "دعم قوي"} عند ${f(wall2.price)} (${wall2.kinds.slice(0, 2).join("، ")}) قبل الهدف الأول — قد يوقف الحركة؛ خذ جزءاً من الربح عنده`);
+    if (costPct !== null && costPct >= (inp.costBlockPct ?? 60)) planBlockers.push(`السبريد ≈ ${costPct.toFixed(0)}% من وقف الخسارة على ${tf} — الصفقة تبدأ بخسارة كبيرة؛ ${lowLiq || hUtc < 7 ? "السوق هادئ والسبريد أعلى الآن — انتظر جلسة لندن (10:00 بتوقيت تركيا) أو " : ""}استخدم فريماً أعلى`);
     else if (costPct !== null && costPct >= 20) cons.push(`السبريد ≈ ${costPct.toFixed(0)}% من الوقف — يقلل العائد الفعلي (يفضّل حساب ECN بسبريد منخفض)`);
     if (d * stretch > 2.2) cons.push(`السعر ممتد ${Math.abs(stretch).toFixed(1)} ATR عن EMA20 — خطر ارتداد`);
     if (tps[1].rr >= 2) pros.push(`عائد:مخاطرة 1:${tps[1].rr.toFixed(1)} حتى TP2`); else if (tps[1].rr < 1.5) cons.push(`عائد:مخاطرة ضعيف 1:${tps[1].rr.toFixed(1)}`);
