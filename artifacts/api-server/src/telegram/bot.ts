@@ -380,6 +380,8 @@ type Flt = FilterResult;
 // ─── Market Data — TwelveData API ─────────────────────────────────────
 interface CacheEntry { data: any; ts: number }
 const marketCache = new Map<string, CacheEntry>();
+/** last closed bar the professional auto-scan judged, per pair/TF (one report per bar) */
+const proSeenBar = new Map<string, string>();
 // A failed fetch is not retried for a short while: the dot scan runs every few
 // seconds, and re-asking a feed that just refused only makes it throttle harder.
 const marketFailUntil = new Map<string, { until: number; msg: string }>();
@@ -428,8 +430,8 @@ function tradePrice(d: any): number { return typeof d.livePrice === "number" && 
  * frame (entry timing) and daily bars for prior day / week levels — e.g. a 5m
  * analysis reads 15m + 5m + 1m. Stored on `d.proReport`; binary mode is skipped.
  */
-async function attachProReport(pair: string, tf: string, d: any, news: { impact: string; minutesUntil: number | null; currency: string; title: string }[] = []): Promise<void> {
-  if (d?.binary) return;
+async function attachProReport(pair: string, tf: string, d: any, news: { impact: string; minutesUntil: number | null; currency: string; title: string }[] = [], opts: { binary?: boolean } = {}): Promise<void> {
+  if (d?.binary && !opts.binary) return;
   try {
     const iv = TIMEFRAMES[tf]?.interval;
     const adj = (iv && ADJACENT_TF[iv]) || { higher: null, lower: null };
@@ -453,7 +455,7 @@ async function attachProReport(pair: string, tf: string, d: any, news: { impact:
       news: high ? { danger: m <= 15, caution: m <= 60, label: `${high.currency} ${high.title} ${high.minutesUntil! >= 0 ? `بعد ${high.minutesUntil} د` : `منذ ${-high.minutesUntil!} د`}` } : undefined,
       poorData: d.poorData ? `${d.qualityNote} — ${d.dataSource}` : null,
       market24x7: pair === "BTCUSD" || pair === "ETHUSD",
-      spread: fxSpread(pair),
+      spread: opts.binary ? null : fxSpread(pair),             // a binary option pays no spread
     }) as ProReport;
   } catch (e: any) { console.warn("[proReport] bot:", e?.message); }
 }
@@ -1345,14 +1347,18 @@ interface CompactSignal {
   entry: number; fmt: (n: number) => string; strengthPct?: number; strengthNote?: string; at: number;
   binary?: { candles: number; tfMin: number };
   forex?: { sl: number };
+  /** a pending stop order (enter only after a break): shown as such, never sent to the market-execution EA */
+  pending?: boolean;
 }
 function compactSignalText(o: CompactSignal): string {
   const p = PAIRS[o.pair];
   const lines = [
     `<b>${o.title}</b>`,
     `${p.flag} <b>${p.label}</b> | <code>${o.tf}</code>`,
-    o.binary ? (o.dir === "BUY" ? `🟢 <b>شراء — CALL</b>` : `🔴 <b>بيع — PUT</b>`) : (o.dir === "BUY" ? `🟢 <b>شراء</b>` : `🔴 <b>بيع</b>`),
-    `💵 الدخول: <code>${o.fmt(o.entry)}</code>`,
+    o.binary ? (o.dir === "BUY" ? `🟢 <b>شراء — CALL</b>` : `🔴 <b>بيع — PUT</b>`)
+      : o.pending ? (o.dir === "BUY" ? `🟢 <b>شراء معلّق (Buy Stop)</b>` : `🔴 <b>بيع معلّق (Sell Stop)</b>`)
+      : (o.dir === "BUY" ? `🟢 <b>شراء</b>` : `🔴 <b>بيع</b>`),
+    o.pending ? `💵 الدخول فقط عند <code>${o.fmt(o.entry)}</code> بعد إغلاق شمعة خلف المستوى` : `💵 الدخول: <code>${o.fmt(o.entry)}</code>`,
   ];
   if (o.binary) {
     lines.push(`⌛ المدة: <b>${o.binary.candles} شموع</b> (${o.binary.candles * o.binary.tfMin} دقيقة)`);
@@ -1383,7 +1389,7 @@ async function sendCompactSignal(bot: TelegramBot, chatId: number, o: CompactSig
     ]] },
   });
   // Forex signals (entry + SL) are also queued for the MT4 bridge EA (/ea).
-  if (o.forex && !o.binary && isFinite(o.forex.sl)) {
+  if (o.forex && !o.binary && !o.pending && isFinite(o.forex.sl)) {
     enqueueEaSignal({ pair: o.pair, dir: o.dir, entry: o.entry, sl: o.forex.sl, source: `${o.title} ${o.tf}` })
       .catch(err => console.warn("[EA] enqueue failed:", err?.message));
   }
@@ -1392,6 +1398,93 @@ async function sendCompactSignal(bot: TelegramBot, chatId: number, o: CompactSig
   // candle the moment it appears. This never places a trade.
   try { enqueueEaMark({ pair: o.pair, dir: o.dir, price: o.entry, kind: o.binary ? "binary" : "forex", candles: o.binary?.candles ?? 0 }); }
   catch (err: any) { console.warn("[EA] mark failed:", err?.message); }
+}
+
+/**
+ * ONE auto signal from the professional report, for BOTH trading styles, short
+ * and direct. Each style has its own eligibility:
+ *   • binary  — an immediate entry only (no strong level / trendline right ahead,
+ *               i.e. not a pending plan); the spread does not apply;
+ *   • forex   — the full plan (market or pending stop order), spread included.
+ * Both need the grade in HAYO_AUTO_PRO_GRADES (default A only — "strong"). With AI on, a
+ * majority of the answering models must confirm the side. Returns what was sent.
+ */
+async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
+  pair: string; tf: string; d: any; news: NewsEvent[]; useAI: boolean; label: string;
+  summary: { lines: string[]; sent: number };
+}): Promise<{ binary: boolean; forex: boolean; expiryMin: number }> {
+  const { pair, tf, d, news, label, summary } = o;
+  const none = { binary: false, forex: false, expiryMin: 0 };
+  await attachProReport(pair, tf, d, news);
+  const pr: ProReport | undefined = d.proReport;
+  if (!pr) { summary.lines.push(`⚠️ ${label}: تعذّر بناء التقرير الفني`); return none; }
+  const pl = pr.plan, side = pl.side;
+  const grades = (process.env.HAYO_AUTO_PRO_GRADES ?? "A").split(",").map(x => x.trim());
+  const onlySpread = pl.blockers.length > 0 && pl.blockers.every(b => b.startsWith("السبريد"));
+  const gradeOk = grades.includes(pl.grade);
+  let forexOk = !!side && pl.action !== "WAIT" && gradeOk;
+  let binaryOk = !!side && !pl.pending && gradeOk && (pl.action !== "WAIT" || onlySpread);
+  const binWhy = !side ? "لا تحيّز واضح" : pl.pending ? "مستوى قوي أمام السعر — لا دخول فوري" : !gradeOk ? `تقييم ${pl.grade}` : (pl.blockers.find(b => !b.startsWith("السبريد")) ?? "");
+  const fxWhy = !side ? "لا تحيّز واضح" : !gradeOk ? `تقييم ${pl.grade}` : (pl.blockers[0] ?? "");
+  if (!forexOk && !binaryOk) {
+    summary.lines.push(`➖ ${label}: ${escHtml(pl.blockers[0] ?? (pl.grade === "—" ? (pl.cons[0] ?? "لا تلاقٍ كافٍ") : `تقييم ${pl.grade}${pl.pending ? " (أمر معلّق)" : ""} أقل من المطلوب`))}`);
+    return none;
+  }
+  // AI (optional): confirm or veto the side
+  let aiLine = "";
+  if (o.useAI) {
+    const chart = await renderPairChart(pair, tf, d).catch(() => null);
+    const htfBias = await computeHtfBias(pair, tf).catch(() => "");
+    const ai = (await runAI(pair, tf, d, news, chart, htfBias)).filter((r: any) => ["BUY", "SELL", "HOLD"].includes(r.signal));
+    const agree = ai.filter((r: any) => r.signal === side).length;
+    if (ai.length >= MIN_AI_ANSWERS && agree * 2 < ai.length) {
+      summary.lines.push(`🤖 ${label}: AI لم يؤكد (${agree}/${ai.length})`);
+      return none;
+    }
+    aiLine = ai.length ? `🤖 AI: ${agree}/${ai.length} يؤكد` : "🤖 AI: لا نموذج متاح — قرار فني";
+  }
+  const f = (v: number) => d.fmt(v), isBuy = side === "BUY";
+  const tfMin = TF_MINUTES[tf] ?? 1, adx = d.ADX?.adx ?? 20;
+  const n = autoConfig.binaryExpiry > 0 ? autoConfig.binaryExpiry : adx >= 30 ? 10 : adx >= 25 ? 7 : adx >= 20 ? 5 : 3;
+  const tfs = pr.timeframes.map(t => `${t.tf} ${t.trend === 1 ? "📈" : t.trend === -1 ? "📉" : "↔️"}`).join(" · ");
+  const fxLine = forexOk && pl.sl !== null
+    ? `💱 <b>فوركس:</b> ${pl.pending ? `${isBuy ? "شراء" : "بيع"} معلّق عند <code>${f(pl.entryFrom!)}</code> بعد إغلاق خلف المستوى` : `دخول <code>${f(pl.entryFrom!)}</code>`} | وقف <code>${f(pl.sl)}</code> | أهداف ${pl.tps.map(t => `<code>${f(t.price)}</code>`).join(" / ")}`
+    : `💱 فوركس: لا — ${escHtml(fxWhy || "غير مؤهلة")}`;
+  const binLine = binaryOk
+    ? `🎰 <b>ثنائي:</b> ${isBuy ? "CALL" : "PUT"} الآن — <b>${n} ${n === 1 ? "شمعة" : "شموع"}</b> (${n * tfMin} د)`
+    : `🎰 ثنائي: لا — ${escHtml(binWhy || "غير مؤهلة")}`;
+  const text = [
+    `📊 <b>إشارة فنية — ${PAIRS[pair].label} ${tf}</b> | تقييم <b>${pl.grade}</b> · تلاقي ${pl.confluence}%`,
+    isBuy ? `🟢 <b>شراء</b>` : `🔴 <b>بيع</b>`,
+    binLine,
+    fxLine,
+    `🧭 ${tfs} — ${escHtml(pr.structure.event)}`,
+    `✅ ${pl.pros.slice(0, 3).map(escHtml).join(" • ")}`,
+    ...(pl.cons.length ? [`⚠️ ${pl.cons.slice(0, 2).map(escHtml).join(" • ")}`] : []),
+    ...(aiLine ? [aiLine] : []),
+  ].join("\n");
+  const full = buildQuickMsg(pair, tf, d, news, await journalStatsLine("pro"), `🔔 <b>إشارة تلقائية — التحليل الكامل</b>`);
+  const id = storeDetails(full, null, `${PAIRS[pair].label} ${tf}`);
+  await sendHtmlSafe(bot, chatId, text, { reply_markup: { inline_keyboard: [[
+    { text: "📋 التحليل الكامل", callback_data: `full:${id}` }, { text: "🔄 إعادة تحليل", callback_data: `pair:${pair}` },
+  ]] } });
+  // journal (separate live stats for each style) + MT4 bridge for immediate forex entries only
+  const px = tradePrice(d);
+  if (binaryOk) {
+    const rb: Recommendation = { dir: side!, conf: pl.confluence, entry: px, sl: NaN, tp: NaN, rr: NaN, levelsFrom: "", reasons: [pr.summary], blockers: [], costPct: null, expiry: n, expiryFrom: "fixed" };
+    await journalRecommendation(pair, TIMEFRAMES[tf].interval, rb, "tg-pro-bin", undefined, `engine:pro:v1;grade:${pl.grade};conf:${pl.confluence}`);
+  }
+  if (forexOk && pl.sl !== null) {
+    const tp = (pl.tps[1] ?? pl.tps[0])?.price ?? NaN;
+    const rf: Recommendation = { pro: pr, dir: side!, conf: pl.confluence, entry: pl.entryFrom ?? px, sl: pl.sl, tp, rr: NaN, levelsFrom: "PRO", reasons: [pr.summary], blockers: [], costPct: null };
+    await journalRecommendation(pair, TIMEFRAMES[tf].interval, rf, o.useAI ? "tg-pro-auto-ai" : "tg-pro-auto");
+    if (!pl.pending) enqueueEaSignal({ pair, dir: side!, entry: rf.entry, sl: pl.sl, source: `PRO ${pl.grade} ${tf}` }).catch(err => console.warn("[EA] enqueue failed:", err?.message));
+  }
+  try { enqueueEaMark({ pair, dir: side!, price: px, kind: binaryOk ? "binary" : "forex", candles: binaryOk ? n : 0 }); } catch { /* draw-only */ }
+  summary.sent++;
+  summary.lines.push(`🚨 ${label}: ${isBuy ? "شراء" : "بيع"} تقييم ${pl.grade} — ${[binaryOk && "ثنائي", forexOk && (pl.pending ? "فوركس معلّق" : "فوركس")].filter(Boolean).join(" + ")}`);
+  console.log(`[AutoScan] 🚨 PRO ${pair} ${tf} ${side} grade ${pl.grade} binary=${binaryOk} forex=${forexOk}${pl.pending ? " (pending)" : ""}`);
+  return { binary: binaryOk, forex: forexOk, expiryMin: n * tfMin };
 }
 
 /** MT4 bridge status / controls (Telegram /ea). */
@@ -1495,7 +1588,14 @@ async function ownerUserId(): Promise<number | null> {
 
 const journalDedup = new Map<string, number>();
 async function journalRecommendation(pair: string, interval: string, rec: Recommendation, source: string, convergenceProfile?: string, extraNote?: string): Promise<number | null> {
-  const isBinary = source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-fusion" || source === "tg-tech" || source === "tg-conv-bin" || source === "tg-conv-shadow";
+  // Professional-report decisions get their own sources (separate live stats)
+  // and carry the pending-order fields the evaluator needs.
+  if (rec.pro && rec.levelsFrom === "PRO") {
+    source = source.startsWith("tg-pro") ? source : source === "tg-manual" ? "tg-pro-ai" : source === "tg-manual-tech" ? "tg-pro" : source;
+    const pl = rec.pro.plan;
+    extraNote = `engine:pro:v1;grade:${pl.grade};conf:${pl.confluence}${pl.pending ? ";pending:1;fillbars:12" : ""}`;
+  }
+  const isBinary = source === "tg-pro-bin" || source === "tg-bin" || source === "tg-wgt" || source === "tg-trap" || source === "tg-box" || source === "tg-tmasr" || source === "tg-fusion" || source === "tg-tech" || source === "tg-conv-bin" || source === "tg-conv-shadow";
   if (rec.dir === "HOLD" || !isFinite(rec.entry) || (!isBinary && !isFinite(rec.sl))) return null;
   const key = `${pair}|${interval}|${rec.dir}|${source}`;
   const dedupMs = isBinary ? 60 * 1000 : 30 * 60 * 1000;
@@ -1507,7 +1607,7 @@ async function journalRecommendation(pair: string, interval: string, rec: Recomm
     const journalId = await insertSignalJournal({
       userId: await ownerUserId(), pair, timeframe: interval, direction: rec.dir,
       entry: rec.entry, stopLoss: isBinary ? rec.entry : rec.sl, takeProfit: isBinary ? null : rec.tp, confidence: rec.conf, source,
-      note: extraNote ? `${extraNote};binary:${rec.expiry ?? 5}` : source === "tg-conv-bin" || source === "tg-conv-shadow"
+      note: extraNote && source.startsWith("tg-pro") && !isBinary ? extraNote : extraNote ? `${extraNote};binary:${rec.expiry ?? 5}` : source === "tg-conv-bin" || source === "tg-conv-shadow"
         ? `binary:${rec.expiry ?? 5};convergence:${convergenceProfile ?? `${convergenceConfig.preset}-${convergenceConfig.useAI ? "ai" : "tech"}:v1:${rec.expiry ?? 5}`}`
         : isBinary ? `binary:${rec.expiry ?? 5}` : rec.levelsFrom === "AI" ? "levels: AI (validated)" : "levels: ATR",
     });
@@ -1516,12 +1616,17 @@ async function journalRecommendation(pair: string, interval: string, rec: Recomm
 }
 
 /** One-line live track record of the bot's own recommendations. */
-async function journalStatsLine(kind: boolean | "binary" | "weights" | "trap" | "forex" = "forex"): Promise<string> {
+async function journalStatsLine(kind: boolean | "binary" | "weights" | "trap" | "forex" | "pro" = "forex"): Promise<string> {
   const k = kind === true ? "binary" : kind === false ? "forex" : kind;
   try {
     const { getJournalStats } = await import("../hayo/db.js");
     const st = await getJournalStats(await ownerUserId(), k);
     if (!st) return "";
+    if (k === "pro") {
+      const closed = Number(st.wins ?? 0) + Number(st.losses ?? 0);
+      if (closed === 0) return `📒 <i>سجل النظام الاحترافي (حي، منذ التطوير): لا صفقات مغلقة بعد (${st.open ?? 0} قيد المتابعة — الأوامر المعلّقة تُحسب فقط إذا وصل السعر للدخول)</i>`;
+      return `📒 <b>سجل النظام الاحترافي (حي):</b> ${closed} مغلقة | فوز <code>${st.winRate}%</code> | متوسط <code>${Number(st.avgR ?? 0) >= 0 ? "+" : ""}${Number(st.avgR ?? 0).toFixed(2)}R</code> | معامل ربح <code>${st.profitFactor}</code>${closed < 30 ? " <i>(عينة صغيرة)</i>" : ""}`;
+    }
     if (k !== "forex") {
       const title = k === "weights" ? "⚖️ سجل نظام الأوزان (حي)" : k === "trap" ? "🪤 سجل فخ السيولة (حي)" : "🎰 سجل الإشارات الثنائية التلقائية";
       const n = Number(st.wins ?? 0) + Number(st.losses ?? 0);
@@ -1831,35 +1936,14 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
               const pre = technicalVerdict({ strategies: (fusionData as any).strategies, filters: (fusionData as any).filters, adx: (fusionData as any).ADX ?? null, minAgreement: autoConfig.minConsensus });
               const stratKey = `${key}:tech`;
               const candleTime = Number(bars[bars.length - 1]?.time) * 1000;
-              // Binary engine: the calibrated FOREX models do not apply here.
-              if (!pre.evidence.length && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
+              // Binary engine: the PROFESSIONAL report decides (higher + selected + lower
+              // frame, structure, trendlines, levels): ONE short message with a binary
+              // section (immediate entry only) and a forex section (full plan).
+              if (pre.lean !== "NEUTRAL" && fusionSignalSeenAt.get(stratKey) !== candleTime && Date.now() >= (binaryBusyUntil.get(stratKey) ?? 0)) {
                 fusionSignalSeenAt.set(stratKey, candleTime);
-                const [news, htfBias] = await Promise.all([fetchEconomicNews(pair), computeHtfBias(pair, tf)]);
-                const td: any = { ...fusionData, htfBias, binary: { expiry: autoConfig.binaryExpiry, tfMin } };
-                const rec = computeRecommendation(pair, td, [], news, { minAgreement: autoConfig.minConsensus, tf });
-                if (rec.dir === "HOLD") {
-                  // A calibrated model saying "no entry" on an ordinary candle is not news.
-                  if (rec.decision?.source !== "calibrated" || rec.blockers.length)
-                    summary.lines.push(`⛔ ${label}: ${rec.decision?.source === "calibrated" ? "النموذج المُعايَر" : `فني ${pre.lean === "BUY" ? "شراء" : "بيع"} ${pre.agreement}%`} — ${rec.blockers[0] ?? rec.decision?.summary ?? "انتظار"}`);
-                } else {
-                  const t = rec.tech!, n = rec.expiry ?? 5, isBuy = rec.dir === "BUY", dec = rec.decision;
-                  await journalRecommendation(pair, TIMEFRAMES[tf].interval, rec, "tg-tech", undefined,
-                    `TECH;src:${dec?.source ?? "agreement"};agree:${t.agreement};n:${t.agreeing}/${t.agreeing + t.opposing};regime:${t.regime}`);
-                  await sendHtmlSafe(bot, ownerChatId, [
-                    `📊 <b>التحليل الفني — إشارة تلقائية</b>`,
-                    `💱 ${PAIRS[pair].label} | ⏱ ${TIMEFRAMES[tf].label}`,
-                    isBuy ? `🟢 <b>شراء (CALL)</b>` : `🔴 <b>بيع (PUT)</b>`,
-                    dec?.source === "calibrated"
-                      ? `🎯 ${dec.valueLabel}`
-                      : `🎯 توافق الأدلة <b>${t.agreement}%</b> (ليست نسبة فوز — غير مُعايَر) — ${t.agreeing} استراتيجية مع، ${t.opposing} ضد`,
-                    ...(dec?.families ?? []).slice(0, 4).map(f => `${f.lean > 0 ? "🟢" : f.lean < 0 ? "🔴" : "⚪"} ${f.name}: ${f.text}`),
-                    dec?.source === "calibrated" ? `✅ لا موانع قاطعة (بيانات، أخبار، تقلب مفرط)` : `✅ الفلاتر: التقلب، الجلسة، RSI، الاتجاه — اجتازت`,
-                    `▶️ ادخل الآن — المدة: <b>${n} ${n === 1 ? "شمعة" : "شموع"}</b> (${n * tfMin} د)`,
-                  ].join("\n"));
-                  binaryBusyUntil.set(stratKey, Date.now() + n * tfMin * 60_000);
-                  summary.sent++;
-                  summary.lines.push(`🚨 ${label}: فني ${isBuy ? "شراء" : "بيع"} ${t.agreement}% — أُرسلت`);
-                }
+                const news = await fetchEconomicNews(pair);
+                const r = await sendProAutoSignal(bot, ownerChatId, { pair, tf, d: { ...fusionData }, news, useAI: false /* binary needs speed: no 30–90 s AI round */, label, summary });
+                if (r.binary || r.forex) binaryBusyUntil.set(stratKey, Date.now() + Math.max(r.expiryMin, tfMin) * 60_000);
               }
             }
             if (!(fusionData as any).poorData && bars.length >= 150 && (autoConfig.binaryUseTrap || autoConfig.binaryUseBox)) {
@@ -1964,6 +2048,18 @@ async function runAutoScan(bot: TelegramBot, ownerChatId: number, lastSignalTime
           summary.checked++;
           if ((d as any).poorData) {
             summary.lines.push(`⚠️ ${label}: بيانات غير صالحة من ${(d as any).dataSource} (${(d as any).qualityNote}) — تم التخطي`);
+            continue;
+          }
+          // Forex auto-signals: the PROFESSIONAL report decides (same engine as the
+          // manual analysis). Judged once per closed bar; only plans graded in
+          // HAYO_AUTO_PRO_GRADES (default A) go out; AI (if on) confirms or vetoes.
+          if (!autoConfig.binary) {
+            const proKey = `${key}:pro`, barT = String((d as any).datetime ?? "");
+            if (proSeenBar.get(proKey) === barT) continue;
+            proSeenBar.set(proKey, barT);
+            const news = await fetchEconomicNews(pair);
+            const r = await sendProAutoSignal(bot, ownerChatId, { pair, tf, d, news, useAI, label, summary });
+            if (r.binary || r.forex) lastSignalTimeLocal.set(key, Date.now());
             continue;
           }
           // Cheap pre-check on the unified verdict before news / HTF / AI calls.
@@ -3882,7 +3978,7 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
           (marketData as any).htfBias = htfBias;
           await attachProReport(pair, tf, marketData, news);
           await journalRecommendation(pair, TIMEFRAMES[tf].interval, computeRecommendation(pair, marketData, [], news), "tg-manual-tech");
-          await deliverLong(bot, chatId, buildQuickMsg(pair, tf, marketData, news, await journalStatsLine()), {
+          await deliverLong(bot, chatId, buildQuickMsg(pair, tf, marketData, news, await journalStatsLine((marketData as any).proReport ? "pro" : "forex")), {
             editMessageId: loadMsgId, replyMarkup: afterResultKeyboard(),
           });
         } else {
@@ -3895,7 +3991,7 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
           await attachProReport(pair, tf, marketData, news);
           const aiResults = await runAI(pair, tf, marketData, news, chart, htfBias);
           await journalRecommendation(pair, TIMEFRAMES[tf].interval, computeRecommendation(pair, marketData, aiResults, news), "tg-manual");
-          await deliverLong(bot, chatId, buildAIMsg(pair, tf, marketData, aiResults, false, news, htfBias, await journalStatsLine()), {
+          await deliverLong(bot, chatId, buildAIMsg(pair, tf, marketData, aiResults, false, news, htfBias, await journalStatsLine((marketData as any).proReport ? "pro" : "forex")), {
             editMessageId: loadMsgId, replyMarkup: afterResultKeyboard(),
           });
           await sendChartPhoto(bot, chatId, chart, `📸 ${p.label} | ${tf} — الشارت الحي الذي قرأته نماذج AI`);

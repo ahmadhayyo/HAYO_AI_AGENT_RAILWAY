@@ -27,6 +27,8 @@ export interface TradePlan {
   entryType: "market" | "pullback" | "breakout" | "range" | "none";
   /** true = a pending order (stop entry beyond a level), not an entry now */
   pending: boolean;
+  /** the side this plan is for, even when its action is WAIT (null = no side, e.g. mid-range) */
+  side: "BUY" | "SELL" | null;
   entryLabel: string;
   entryFrom: number | null; entryTo: number | null;
   sl: number | null;
@@ -419,7 +421,7 @@ export function buildProReport(inp: {
     if (highers.length && highers.every(h => h.trend === -d) && (grade === "A" || grade === "B")) { grade = "C"; cons.push("صفقة عكس اتجاه الإطار الأعلى — حجم أصغر وأهداف أقرب"); }
     const conf = Math.round(100 * pros.length / Math.max(1, pros.length + cons.length));
     return {
-      action: grade === "—" || planBlockers.length ? "WAIT" : d === 1 ? "BUY" : "SELL",
+      action: grade === "—" || planBlockers.length ? "WAIT" : d === 1 ? "BUY" : "SELL", side: d === 1 ? "BUY" : "SELL",
       entryType, pending: entryType === "breakout", entryLabel, entryFrom, entryTo, sl, tps,
       invalidation: `${d === 1 ? "إغلاق تحت" : "إغلاق فوق"} ${f(sl)} يلغي السيناريو`,
       grade, confluence: conf, pros, cons, blockers: planBlockers,
@@ -452,7 +454,7 @@ export function buildProReport(inp: {
     const nearS = s && s.distAtr <= 0.8, nearR = r && r.distAtr <= 0.8;
     plan = nearS && !nearR && buy.entryType !== "breakout" ? { ...buy, entryType: "range", pending: false, entryLabel: `التحيّز مختلط بين الأطر والسعر عند دعم ${f(s.price)} — شراء من الدعم`, action: buy.action }
       : nearR && !nearS && sell.entryType !== "breakout" ? { ...sell, entryType: "range", pending: false, entryLabel: `التحيّز مختلط بين الأطر والسعر عند مقاومة ${f(r.price)} — بيع من المقاومة`, action: sell.action }
-      : { ...buy, action: "WAIT", entryType: "none", pending: false, grade: "—", blockers: [...blockers], entryFrom: null, entryTo: null, sl: null, tps: [],
+      : { ...buy, action: "WAIT", side: null, entryType: "none", pending: false, grade: "—", blockers: [...blockers], entryFrom: null, entryTo: null, sl: null, tps: [],
           entryLabel: s && r ? `التحيّز مختلط والسعر بين ${f(s.price)} و${f(r.price)} — انتظر وصوله إلى أحد المستويين` : "لا تحيّز واضح — انتظر",
           pros: [], cons: ["لا تحيّز واضح على الأطر"], invalidation: "—" };
     if (s) primary = { dir: "BUY", title: "سيناريو الشراء من الدعم", trigger: `ارتداد من ${f(s.price)} (${s.kinds[0]})`, targets: r ? f(r.price) : "—", invalidation: `إغلاق تحت ${f(s.price - 0.3 * atr)}` };

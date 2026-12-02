@@ -149,7 +149,7 @@ setTimeout(async () => {
 const BINARY_PAYOUT = Number(process.env.HAYO_BINARY_PAYOUT ?? 0.83);
 // Every journal source graded by price at expiry (no SL/TP). tg-box and
 // tg-tmasr were missing here, so their SL = entry made every one an instant loss.
-const BINARY_JOURNAL_SOURCES = new Set(["tg-bin", "tg-wgt", "tg-trap", "tg-box", "tg-tmasr", "tg-tech", "tg-conv-bin", "tg-conv-shadow"]);
+const BINARY_JOURNAL_SOURCES = new Set(["tg-pro-bin", "tg-bin", "tg-wgt", "tg-trap", "tg-box", "tg-tmasr", "tg-tech", "tg-conv-bin", "tg-conv-shadow"]);
 async function evaluateSignalJournal(): Promise<void> {
   let open: any[] = [];
   try { open = await getOpenSignals(); } catch { return; }
@@ -245,7 +245,23 @@ async function evaluateSignalJournal(): Promise<void> {
       const isBuy = s.direction === "BUY";
       const rDen = Math.abs(entry - sl) || 1e-9;
       // Look at candles strictly AFTER the signal was created, oldest → newest.
-      const after = candles.filter((c) => c.time > created).sort((a, b) => a.time - b.time);
+      let after = candles.filter((c) => c.time > created).sort((a, b) => a.time - b.time);
+      // Pending stop order (professional report: "sell only after the support
+      // breaks"): it counts ONLY once price reaches the entry. Price reaching the
+      // stop first, or no fill within `fillbars` candles, cancels it (expired —
+      // not a win or a loss). The fill candle itself is checked for the stop.
+      const pend = String(s.note ?? "").match(/pending:1(?:;fillbars:(\d+))?/);
+      if (pend) {
+        const fillBars = Number(pend[1] ?? 12), tfMs = TF_MS[timeframe] ?? 36e5;
+        const fillAt = after.findIndex(c => (isBuy ? c.high >= entry : c.low <= entry));
+        const stopFirst = after.findIndex(c => (isBuy ? c.low <= sl : c.high >= sl));
+        if (fillAt < 0) {
+          if ((stopFirst >= 0) || now - created > fillBars * tfMs) await closeSignalJournal(s.id, "expired", null, null).catch(() => {});
+          continue;
+        }
+        if (stopFirst >= 0 && stopFirst < fillAt) { await closeSignalJournal(s.id, "expired", null, null).catch(() => {}); continue; }
+        after = after.slice(fillAt);
+      }
       let done = false;
       for (const c of after) {
         const hitSL = isBuy ? c.low <= sl : c.high >= sl;
