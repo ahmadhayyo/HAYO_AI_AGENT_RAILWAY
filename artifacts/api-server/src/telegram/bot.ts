@@ -24,6 +24,7 @@ import { decide, type TechDecision } from "../hayo/tech-decision";
 import { refreshCalibrations, runCalibration, calibReport, storedCalibration, activeCalibrations, CALIB_TFS, CALIB_PROFILES } from "../hayo/tech-calib";
 import { fmtR, FX_PROFILES, fxSpread } from "../hayo/fx-sim";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "../hayo/pro-analysis";
+import { computeMarketReading, readingText, intervalSeconds, type MarketReading } from "../hayo/market-reading";
 import { runClaudeEdge, edgeReport, refreshEdge, edgeRun, edgeCell, edgeLine, edgeAllows, edgeGateMode, setEdgeGateMode, EDGE_TFS } from "../hayo/claude-edge";
 import { runMomentumLab, momentumReport, momentumSignal, MOMENTUM_ASSETS } from "../hayo/momentum-lab";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
@@ -603,6 +604,11 @@ async function fetchMarketCandlesOnce(pair: string, tfCfg: TfConfig, opts: { use
     })),
   };
 
+  // Descriptive market reading (statistical MTF S/R + extremes) — never a signal.
+  try {
+    (marketResult as any).reading = computeMarketReading(marketResult.candlesLong, intervalSeconds(tfCfg.interval), dec);
+  } catch (e: any) { console.warn("[Bot] marketReading:", e?.message); }
+
   marketCache.set(cacheKey, { data: marketResult, ts: Date.now() });
   console.log(`[Bot] ✅ ${pair} ${tfCfg.interval} via ${source || "?"} — ${closes.length} candles, price: ${fmt(price)}`);
   return marketResult;
@@ -777,7 +783,7 @@ ${d.strategies.map(s=>`• ${s.emoji} ${s.name}: ${s.signal==="BUY"?"🟢 BUY":s
 متوسط قوة الإشارة: ${avgStr}%
 
 🔍 الفلاتر (${d.filters.filter(f=>f.passed).length}/${d.filters.length} اجتازت):
-${d.filters.map(f=>`• ${f.emoji} ${f.name}: ${f.passed?"✅":"⚠️"} — ${f.desc}`).join("\n")}${newsContext}${(d as any).proReport ? `\n\n${proReportText((d as any).proReport)}` : ""}`;
+${d.filters.map(f=>`• ${f.emoji} ${f.name}: ${f.passed?"✅":"⚠️"} — ${f.desc}`).join("\n")}${newsContext}${(d as any).proReport ? `\n\n${proReportText((d as any).proReport)}` : ""}${(d as any).reading ? `\n\n${readingText((d as any).reading, PAIRS[pair]?.decimals ?? 5)}` : ""}`;
 
   const sys = `أنت محلل أسواق مالية خبير متخصص في الفوركس والذهب والعملات الرقمية. ستحصل على تحليل شامل يتضمن مؤشرات تقنية + إشارات من ${d.strategies.length} استراتيجية + نتائج ${d.filters.length} فلاتر تأكيد${news.length>0?" + أخبار اقتصادية":""}.
 
@@ -790,6 +796,7 @@ ${news.some(e=>e.impact==="High")?"5. 📰 هناك أخبار عالية الت
 6. 📐 المستويات: رقم واحد لكل حقل (لا نطاقات ولا نص). في الشراء: الوقف < الدخول < الهدف، وفي البيع العكس. الوقف لا يقل عن 1×ATR (ATR = ${d.fmt(d.ATR)}) والعائد:المخاطرة 1.5 على الأقل؛ إن تعذّر ذلك فأجب HOLD.
 7. إذا كانت الإشارات متعارضة فالجواب الصحيح HOLD — لا تختر اتجاهاً لمجرد وجود أغلبية ضئيلة.
 8. 📑 إذا وُجد "التقرير الفني الاحترافي للمنصة" (الإطار الأعلى + الحالي + الأدنى، البنية، خطوط الاتجاه، المستويات، الخطة): راجعه كمحلل أول — أكّد اتجاه خطته بنفس مستوياتها أو أعد HOLD مع السبب. لا تعطِ صفقة تصطدم بمستوى قوي أو خط اتجاه قريب أمامها.
+9. 📐 "قراءة السوق" (مستويات دعم/مقاومة إحصائية بدرجات A/B + القيم المتطرفة) سياق وصفي قِيس ولم يُظهر أفضلية في الفوركس: ضع الوقف خلف مستوى حقيقي منها والهدف عند المستوى التالي، ولا تجعل القيم المتطرفة أو ملامسة المستوى وحدها سبباً لإشارة أو لرفع الثقة.
 
 يجب أن ترد فقط بتنسيق JSON صحيح:
 {"signal":"BUY"|"SELL"|"HOLD","confidence":0-100,"reasoning":"تحليل 3-4 جمل يذكر الاستراتيجيات والفلاتر والأخبار","entryZone":"مستوى الدخول","stopLoss":"وقف الخسارة","takeProfit":"جني الأرباح","risk":"LOW"|"MEDIUM"|"HIGH"}
@@ -912,7 +919,30 @@ function proTopLines(pair: string, d: any, aiResults: any[], news: NewsEvent[]):
     out.push(`${i === 0 ? "①" : "②"} <b>${escHtml(sc.title)}</b>: ${escHtml(sc.trigger)} → ${escHtml(sc.targets)} <i>(إلغاء: ${escHtml(sc.invalidation)})</i>`);
   out.push(`🌊 ${r.volatility.regime} — ATR <code>${f(r.volatility.atr)}</code>${r.volatility.adrUsedPct !== null ? ` — قطع ${r.volatility.adrUsedPct}% من مداه اليومي` : ""}`);
   for (const x of r.risks) out.push(`⚠️ ${escHtml(x)}`);
+  out.push(...readingLines(d));
   out.push(`<i>التقييم A/B/C = تلاقي العوامل، وليس احتمال ربح مضموناً. مخاطرة 1–2% من الرصيد.</i>`);
+  return out;
+}
+
+/** Compact Telegram block of the descriptive market reading (statistical MTF S/R + extremes). */
+function readingLines(d: any): string[] {
+  const r: MarketReading | null | undefined = d?.reading;
+  if (!r) return [];
+  const f = (v: number) => d.fmt(v);
+  const tr = (t: string) => (t === "UP" ? "📈" : t === "DOWN" ? "📉" : t === "RANGE" ? "↔️" : "—");
+  const out = [``, `<b>━━ 📐 قراءة السوق (${r.tfs.join(" / ")}) — وصفية، ليست إشارة ━━</b>`,
+    `🧭 بنية القمم/القيعان: ${r.trendByTf.map(t => `${t.tf} ${tr(t.trend)}`).join(" · ")}`];
+  const lv = (x: MarketReading["levels"][number]) => `<code>${f(x.price)}</code> ${x.tf} <b>${x.tier}</b> (z=${x.z}، ${x.distAtr} ATR)`;
+  const res = r.levels.filter(x => x.side === "resistance").sort((a, b) => a.price - b.price).slice(0, 3);
+  const sup = r.levels.filter(x => x.side === "support").sort((a, b) => b.price - a.price).slice(0, 3);
+  out.push(res.length ? `🔴 مقاومات إحصائية: ${res.map(lv).join(" | ")}` : `🔴 لا مقاومة ذات دلالة قريبة`);
+  out.push(sup.length ? `🟢 دعوم إحصائية: ${sup.map(lv).join(" | ")}` : `🟢 لا دعم ذو دلالة قريب`);
+  if (r.atLevel) out.push(`🎯 آخر شمعة تلامس ${r.atLevel.side === "support" ? "دعم" : "مقاومة"} ${r.atLevel.tf} درجة ${r.atLevel.tier}`);
+  const hot = r.extremes.filter(e => e.state);
+  out.push(hot.length
+    ? `🌡️ قيم متطرفة: ${hot.map(e => `${escHtml(e.label)} ${escHtml(e.value)} (${e.state === "oversold" ? "تشبع بيعي" : "تشبع شرائي"})`).join(" • ")}`
+    : `🌡️ لا قيم متطرفة حالياً`);
+  out.push(`<i>ℹ️ قيست على 23 زوجاً: المستويات والقيم المتطرفة لا تعطي أفضلية فوركس وحدها — للسياق وأماكن الوقف/الهدف فقط.</i>`);
   return out;
 }
 

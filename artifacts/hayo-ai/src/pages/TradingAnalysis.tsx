@@ -134,6 +134,8 @@ interface TradingData {
   } | null;
   /** Desk-style professional report (server pro-analysis.ts). */
   proReport?: ProReport | null;
+  /** Descriptive market reading (server market-reading.ts): MTF statistical S/R + extremes. Never a signal. */
+  marketReading?: MarketReadingData | null;
   technicalVerdict?: {
     direction: "BUY" | "SELL" | "HOLD";
     lean?: "BUY" | "SELL" | "NEUTRAL";   // weighted technical side before the gates
@@ -1080,6 +1082,74 @@ function proLevels(r?: ProReport | null): { sl: number; tp: number } | null {
   return { sl: r.plan.sl, tp: (r.plan.tps[1] ?? r.plan.tps[0]).price };
 }
 
+interface MarketReadingData {
+  tfs: [string, string, string];
+  levels: { tf: string; price: number; side: "support" | "resistance"; tier: "A" | "B"; z: number; touches: number; distAtr: number }[];
+  nearestSupport: MarketReadingData["levels"][number] | null;
+  nearestResistance: MarketReadingData["levels"][number] | null;
+  atLevel: MarketReadingData["levels"][number] | null;
+  trendByTf: { tf: string; trend: "UP" | "DOWN" | "RANGE" | "?" }[];
+  extremes: { id: string; label: string; value: string; state: "oversold" | "overbought" | null }[];
+  extremeBias: "oversold" | "overbought" | "mixed" | "none";
+  summary: string[];
+  evidenceNote: string;
+}
+
+/** Descriptive market reading — statistical S/R levels on 3 timeframes + extreme-value panel. No BUY/SELL. */
+function MarketReadingCard({ r, decimals }: { r: MarketReadingData; decimals: number }) {
+  const trendTxt = (t: string) => (t === "UP" ? "📈 صاعد" : t === "DOWN" ? "📉 هابط" : t === "RANGE" ? "↔️ عرضي" : "—");
+  return (
+    <details className="rounded-2xl border border-cyan-400/30 bg-gradient-to-b from-cyan-500/10 to-transparent p-4" open>
+      <summary className="cursor-pointer font-bold text-sm text-white/90 flex flex-wrap items-center gap-2">
+        <span>📐 قراءة السوق — مستويات {r.tfs.join(" / ")} + القيم المتطرفة</span>
+        <span className="text-[11px] font-normal px-2 py-0.5 rounded-lg bg-white/5 border border-white/10 text-white/60">وصفية — ليست إشارة</span>
+      </summary>
+      <div className="mt-3 space-y-3">
+        <div className="flex flex-wrap gap-2 text-xs">
+          {r.trendByTf.map(t => (
+            <span key={t.tf} className="px-2 py-1 rounded-lg bg-white/5 border border-white/10">{t.tf}: {trendTxt(t.trend)}</span>
+          ))}
+        </div>
+        {r.atLevel && (
+          <p className="text-xs text-cyan-200">
+            🎯 آخر شمعة تلامس {r.atLevel.side === "support" ? "دعم" : "مقاومة"} {r.atLevel.tf} درجة {r.atLevel.tier} عند {r.atLevel.price.toFixed(decimals)}
+          </p>
+        )}
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="text-white/50">
+              <tr><th className="text-right p-1">النوع</th><th className="text-right p-1">الإطار</th><th className="text-right p-1">السعر</th><th className="text-right p-1">الدرجة</th><th className="text-right p-1">z</th><th className="text-right p-1">لمسات</th><th className="text-right p-1">البعد (ATR)</th></tr>
+            </thead>
+            <tbody>
+              {r.levels.length === 0 && <tr><td colSpan={7} className="p-2 text-white/50">لا مستويات ذات دلالة إحصائية قريبة من السعر</td></tr>}
+              {r.levels.map((l, i) => (
+                <tr key={i} className="border-t border-white/5">
+                  <td className={`p-1 ${l.side === "resistance" ? "text-red-300" : "text-emerald-300"}`}>{l.side === "resistance" ? "مقاومة" : "دعم"}</td>
+                  <td className="p-1">{l.tf}</td>
+                  <td className="p-1 font-mono">{l.price.toFixed(decimals)}</td>
+                  <td className="p-1"><span className={`px-1.5 rounded ${l.tier === "A" ? "bg-amber-400 text-black font-bold" : "bg-white/10"}`}>{l.tier}</span></td>
+                  <td className="p-1">{l.z}</td>
+                  <td className="p-1">{l.touches}</td>
+                  <td className="p-1">{l.distAtr}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+          {r.extremes.map(e => (
+            <div key={e.id} className={`text-xs flex justify-between gap-2 px-2 py-1 rounded-lg border ${e.state === "oversold" ? "border-emerald-400/40 bg-emerald-500/10" : e.state === "overbought" ? "border-red-400/40 bg-red-500/10" : "border-white/10 bg-white/5"}`}>
+              <span className="text-white/70">{e.label}</span>
+              <span className="font-mono">{e.value}{e.state ? (e.state === "oversold" ? " · تشبع بيعي" : " · تشبع شرائي") : ""}</span>
+            </div>
+          ))}
+        </div>
+        <p className="text-[11px] leading-relaxed text-white/55 bg-black/20 rounded-xl p-2">ℹ️ {r.evidenceNote}</p>
+      </div>
+    </details>
+  );
+}
+
 function ProReportCard({ r }: { r: ProReport }) {
   const f = (v: number | null | undefined) => (v === null || v === undefined || !isFinite(v) ? "—" : v.toFixed(r.decimals));
   const dirColor = (d: string) => d === "BUY" ? "text-emerald-300" : d === "SELL" ? "text-red-300" : "text-amber-200";
@@ -1986,6 +2056,11 @@ export default function TradingAnalysis() {
             >
               {/* Desk-style professional report — the main technical analysis */}
               {tradingData && !analyzeMutation.isPending && tradingData.proReport && <ProReportCard r={tradingData.proReport} />}
+
+              {/* Descriptive market reading — statistical S/R levels + extremes (never a signal) */}
+              {tradingData && !analyzeMutation.isPending && tradingData.marketReading && (
+                <MarketReadingCard r={tradingData.marketReading} decimals={tradingData.proReport?.decimals ?? (String(tradingData.pair ?? "").includes("JPY") ? 3 : 5)} />
+              )}
 
               {/* Deterministic Technical Verdict — objective aggregate of all layers */}
               {/* Without the professional report (older server) the rule verdict is the decision; with it, ONE decision only. */}

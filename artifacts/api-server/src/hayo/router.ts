@@ -15,6 +15,7 @@ import {
 } from "./market-analysis";
 import { technicalVerdict as unifiedVerdict, aiDecisionGates, type VerdictInput } from "./tech-verdict";
 import { aiConsensus, aiLevelsProblem, MIN_AI_ANSWERS, type AiConsensus } from "./ai-consensus";
+import { computeMarketReading, readingText, intervalSeconds, type MarketReading } from "./market-reading";
 import { decide, type TechDecision } from "./tech-decision";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "./pro-analysis";
 import { fxSpread } from "./fx-sim";
@@ -4560,6 +4561,16 @@ ${scanSummary}
           });
         } catch (e: any) { console.warn("[analyzeMarket] proReport:", e?.message); }
 
+        // ── Market reading: MTF statistical S/R levels + extreme-value panel ──
+        // Descriptive only (measured: no forex edge) — never feeds the verdict.
+        let marketReading: MarketReading | null = null;
+        try {
+          marketReading = computeMarketReading(
+            candlesAll.map(c => ({ time: String(c.datetime), open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) })),
+            intervalSeconds(input.timeframe), decimals,
+          );
+        } catch (e: any) { console.warn("[analyzeMarket] marketReading:", e?.message); }
+
         const marketContext = `═══════════════════════════════
 تحليل زوج ${input.pair} — الإطار الزمني: ${input.timeframe}
 السعر الحالي: ${fmt(currentPrice)} (المصدر: ${priceSource})
@@ -4605,6 +4616,7 @@ ${decision.families.map(f => `  - ${f.name}: ${f.text}`).join("\n")}
   📐 ${decision.levelsLabel}${decision.levels.atr ? ` — ATR ${fmt(decision.levels.atr)}` : ""}${decision.blockers.length ? `\n  ⛔ ${decision.blockers.join(" | ")}` : ""}` : ""}
 
 ${proReport ? `\n${proReportText(proReport)}\n` : ""}
+${marketReading ? `\n${readingText(marketReading, decimals)}\n` : ""}
 ملاحظة: الاتجاه الرئيسي ${trendFilter?.allowsBuy ? "📈 صاعد" : "📉 هابط"} — ${trendFilter?.allowsBuy ? "يفضّل الشراء" : "يفضّل البيع"}.`.trim();
 
         const systemPrompt = `أنت محلل أسواق مالية خبير ومتخصص في الفوركس والذهب والعملات الرقمية. ستحصل على تحليل شامل يتضمن مؤشرات تقنية متقدمة + إشارات من 16 استراتيجية تداول (منها بنية السوق وفيبوناتشي والدايفرجنس ونماذج الشموع) + نتائج فلاتر تأكيد + انحياز الإطار الأعلى (MTF) + فلتر أخبار حي + حُكم فني آلي.
@@ -4619,6 +4631,7 @@ ${proReport ? `\n${proReportText(proReport)}\n` : ""}
 4. 🏛️ لا شراء تحت مقاومة قوية مباشرة ولا بيع فوق دعم قوي مباشرة إلا عند اختراق مؤكد.
 5. 📰 الأخبار: داخل ±15 دقيقة من خبر عالي التأثير → HOLD. خلال ساعة → قلّل الثقة.
 6. إذا كانت خطة المنصة "انتظار" فلا تخترع صفقة إلا إذا رأيت سبباً قوياً واضحاً واذكره صراحة.
+7. 📐 "قراءة السوق" (مستويات دعم/مقاومة إحصائية بدرجات A/B + لوحة القيم المتطرفة) سياق وصفي قِيس ولم يُظهر أفضلية في الفوركس: استخدم مستوياتها لوضع الوقف خلف مستوى حقيقي والأهداف عند المستوى التالي، ولا تجعل القيم المتطرفة أو ملامسة المستوى وحدها سبباً لإشارة أو لرفع الثقة.
 - إذا وافقت: أعد نفس الاتجاه مع مستويات الدخول/الوقف/الهدف (يمكنك تحسينها بالاعتماد على المستويات المذكورة).
 - إذا رأيت خللاً جوهرياً: أعد HOLD واشرح السبب بدقة.
 - confidence = مدى اقتناعك بالخطة (ليست نسبة فوز).
@@ -4771,6 +4784,7 @@ ${proReport ? `\n${proReportText(proReport)}\n` : ""}
           technicalVerdict,
           decision,
           proReport,
+          marketReading,
           results: aiResultsWeb,
           aiConsensus: aiConsensusWeb,
         };
