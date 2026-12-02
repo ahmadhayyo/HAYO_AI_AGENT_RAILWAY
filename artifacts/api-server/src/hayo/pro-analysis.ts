@@ -38,6 +38,10 @@ export interface TradePlan {
   confluence: number;                     // % of the counted factors that support the plan
   pros: string[]; cons: string[];
   blockers: string[];
+  /** market situation: with the higher-frame trend (continuation), against it (reversal), a breakout, or a range */
+  setup: "continuation" | "reversal" | "breakout" | "range";
+  /** the strict HIGH-ACCURACY setup: grade A, aligned & strong higher-frame trend, continuation, not over-extended — the only regime that showed an edge in the lab */
+  highAccuracy: boolean;
 }
 export interface Scenario { dir: "BUY" | "SELL"; title: string; trigger: string; targets: string; invalidation: string }
 export interface ProReport {
@@ -431,11 +435,23 @@ export function buildProReport(inp: {
     else if (hiFlat) cap("B", `الإطار الأعلى ${hiRead!.tf} بلا اتجاه`);
     if (!(hiWith && mainWith)) cap("B", "لا توافق كامل بين الإطار الأعلى والحالي");
     const conf = Math.round(100 * pros.length / Math.max(1, pros.length + cons.length));
+    // Trend-continuation vs reversal, and the strict high-accuracy regime. The lab
+    // showed classic indicators have NO directional edge on FX majors intraday, but a
+    // measurable one in aligned higher-frame trends (metals on 4h) — so a high-accuracy
+    // signal fires ONLY there: grade A, the higher frame trending (strong) WITH the trade,
+    // the current frame with it, a continuation entry, and not already over-extended.
+    const alignedTrend = !!hiRead && hiRead.trend === d && main.trend === d;
+    const strongHi = !!hiRead && (hiRead.adx >= 22 || hiRead.strength === "قوي");
+    const setup: TradePlan["setup"] = entryType === "breakout" ? "breakout"
+      : hiRead && hiRead.trend === d ? "continuation"
+      : hiRead && hiRead.trend === -d ? "reversal"
+      : main.trend === d ? "continuation" : main.trend === -d ? "reversal" : "range";
+    const highAccuracy = grade === "A" && alignedTrend && strongHi && setup === "continuation" && evDir !== -d && !(d * stretch > 2.0);
     return {
       action: grade === "—" || planBlockers.length ? "WAIT" : d === 1 ? "BUY" : "SELL", side: d === 1 ? "BUY" : "SELL",
       entryType, pending: entryType === "breakout", entryLabel, entryFrom, entryTo, sl, tps,
       invalidation: `${d === 1 ? "إغلاق تحت" : "إغلاق فوق"} ${f(sl)} يلغي السيناريو`,
-      grade, confluence: conf, pros, cons, blockers: planBlockers,
+      grade, confluence: conf, pros, cons, blockers: planBlockers, setup, highAccuracy,
     };
   };
 

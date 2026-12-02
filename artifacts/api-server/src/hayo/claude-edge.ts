@@ -64,7 +64,9 @@ export interface CellSummary {
   mirror: number; hit5: number; hit10: number; hit20: number;
   bin: { n: number; wr: number; mean: number; status: CellStatus };
 }
-export interface EdgeDiag { n: number; tp2: number; tp1: number; atr: number; mirror: number; hit5: number; hit10: number; hit20: number }
+export interface EdgeDiag { n: number; tp2: number; tp1: number; atr: number; mirror: number; hit5: number; hit10: number; hit20: number;
+  /** the strict HIGH-ACCURACY subset (aligned strong-trend continuation): how it compares to all signals */
+  hq: { n: number; atr: number; hit5: number; hit10: number; hit20: number; binN: number; binWr: number } }
 export interface EdgeRun { tf: string; at: number; from: number; to: number; pairs: string[]; cells: CellSummary[]; tested: number; notes: string[]; diag?: EdgeDiag }
 
 const sum = (a: number[]) => a.reduce((s, v) => s + v, 0);
@@ -152,6 +154,7 @@ export async function runClaudeEdge(opts: {
   const notes: string[] = [];
   const pairsDone: string[] = [];
   let tFrom = Infinity, tTo = 0;
+  const hq = { atr: [] as number[], h5: [] as number[], h10: [] as number[], h20: [] as number[], bin: [] as number[] };
   const yieldNow = () => new Promise<void>(r => setImmediate(r));
   for (const [pi, p] of opts.pairs.entries()) {
     if (opts.shouldStop?.()) { notes.push("أوقف مبكراً"); break; }
@@ -213,8 +216,16 @@ export async function runClaudeEdge(opts: {
           busyDiag = i + BIN_N;
           const ra = simAtr(b, i, dd1, atrS[i], sp); if (ra !== null) cell.fx.atr[half].push(ra);
           const rm = simAtr(b, i, dd1 === 1 ? -1 : 1, atrS[i], sp); if (rm !== null) cell.mirror.push(rm);
+          const hits: number[] = [];
           for (const [N, arr] of [[5, cell.hits.h5], [10, cell.hits.h10], [20, cell.hits.h20]] as const)
-            if (i + N < n) { const mv = b[i + N].close - b[i + 1].open; if (mv) (arr as number[]).push(dd1 * mv > 0 ? 1 : 0); }
+            if (i + N < n) { const mv = b[i + N].close - b[i + 1].open; if (mv) { const h = dd1 * mv > 0 ? 1 : 0; (arr as number[]).push(h); hits.push(h); } }
+          if (pl.highAccuracy) {                                  // the strict high-accuracy subset, pooled over the run
+            if (ra !== null) hq.atr.push(ra);
+            if (i + 5 < n) { const mv = b[i + 5].close - b[i + 1].open; if (mv) hq.h5.push(dd1 * mv > 0 ? 1 : 0); }
+            if (i + 10 < n) { const mv = b[i + 10].close - b[i + 1].open; if (mv) hq.h10.push(dd1 * mv > 0 ? 1 : 0); }
+            if (i + 20 < n) { const mv = b[i + 20].close - b[i + 1].open; if (mv) hq.h20.push(dd1 * mv > 0 ? 1 : 0); }
+            const rbq = simBinary(b, i, pl.side); if (rbq !== null) hq.bin.push(rbq);
+          }
         }
       }
       const immediate = pl.entryType === "market" || pl.entryType === "range";
@@ -267,6 +278,8 @@ export async function runClaudeEdge(opts: {
     tp2: pool(c => [...c.fx.tp2.train, ...c.fx.tp2.test]), tp1: pool(c => [...c.fx.tp1.train, ...c.fx.tp1.test]),
     atr: pool(c => [...c.fx.atr.train, ...c.fx.atr.test]), mirror: pool(c => c.mirror),
     hit5: pool(c => c.hits.h5), hit10: pool(c => c.hits.h10), hit20: pool(c => c.hits.h20),
+    hq: { n: hq.atr.length, atr: mean(hq.atr), hit5: mean(hq.h5), hit10: mean(hq.h10), hit20: mean(hq.h20),
+      binN: hq.bin.length, binWr: hq.bin.length ? hq.bin.filter(r => r > 0).length / hq.bin.length : 0 },
   };
   const run: EdgeRun = { tf, at: Date.now(), from: tFrom, to: tTo, pairs: pairsDone, cells: summaries, tested, notes, diag };
   if (opts.save !== false) {
@@ -330,6 +343,9 @@ export function edgeReport(run: EdgeRun): string {
       `• هل الاتجاه صحيح؟ السعر تحرك مع الإشارة بعد 5 شموع ${pc(g.hit5)} | 10 ${pc(g.hit10)} | 20 ${pc(g.hit20)} (العشوائي 50%)`,
       `• طريقة الخروج: الهدف الثاني ${r2(g.tp2)} | الهدف الأول ${r2(g.tp1)} | وقف=هدف 1.5 ATR ${r2(g.atr)}`,
       `• المرآة (نفس الصفقات بالاتجاه المعاكس، 1.5 ATR): ${r2(g.mirror)}`,
+      g.hq.n >= 20
+        ? `• 🎯 إشارات الدقة العالية فقط (اتجاه أعلى قوي + استمرار، n=${g.hq.n}): إصابة الاتجاه بعد 5 ${(g.hq.hit5 * 100).toFixed(1)}% | 10 ${(g.hq.hit10 * 100).toFixed(1)}% | 20 ${(g.hq.hit20 * 100).toFixed(1)}% | عائد 1.5 ATR ${r2(g.hq.atr)}${g.hq.binN >= 20 ? ` | ثنائي فوز ${(g.hq.binWr * 100).toFixed(1)}% على ${g.hq.binN}` : ""}`
+        : `• 🎯 إشارات الدقة العالية: عددها ${g.hq.n} فقط — أقل من أن يُحكم عليها على هذا الفريم/الفترة`,
       // verdict on the direction from the hit rates: ±1.5 binomial standard errors around 50 %
       (() => { const se = 1.5 * 0.5 / Math.sqrt(Math.max(1, g.n)); const avg = (g.hit5 + g.hit10 + g.hit20) / 3;
         return avg > 0.5 + se ? (Math.max(g.tp2, g.tp1, g.atr) < 0 ? "✅ اتجاه الإشارات أفضل من العشوائي — الخسارة سببها إدارة الصفقة (الوقف/الهدف/السبريد)" : "✅ اتجاه الإشارات أفضل من العشوائي")
