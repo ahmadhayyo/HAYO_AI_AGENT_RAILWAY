@@ -869,8 +869,10 @@ function proTopLines(pair: string, d: any, aiResults: any[], news: NewsEvent[]):
   const pl = r.plan, f = (v: number) => d.fmt(v);
   const answered = aiResults.filter((x: any) => ["BUY", "SELL", "HOLD"].includes(x.signal));
   const lim = pl.entryType === "pullback";
-  const head = rec.dir === "BUY" ? (pl.pending ? "🟢 <b>شراء معلّق (Buy Stop)</b>" : lim ? "🟢 <b>شراء عند الارتداد (Buy Limit)</b>" : "🟢 <b>شراء</b>")
-    : rec.dir === "SELL" ? (pl.pending ? "🔴 <b>بيع معلّق (Sell Stop)</b>" : lim ? "🔴 <b>بيع عند الارتداد (Sell Limit)</b>" : "🔴 <b>بيع</b>") : "🟡 <b>انتظار — لا صفقة الآن</b>";
+  const hq = pl.highAccuracy ? " 🎯 <b>دقة عالية</b>" : "";
+  const head = (rec.dir === "BUY" ? (pl.pending ? "🟢 <b>شراء معلّق (Buy Stop)</b>" : lim ? "🟢 <b>شراء عند الارتداد (Buy Limit)</b>" : "🟢 <b>شراء</b>")
+    : rec.dir === "SELL" ? (pl.pending ? "🔴 <b>بيع معلّق (Sell Stop)</b>" : lim ? "🔴 <b>بيع عند الارتداد (Sell Limit)</b>" : "🔴 <b>بيع</b>") : "🟡 <b>انتظار — لا صفقة الآن</b>")
+    + (rec.dir !== "HOLD" ? hq : "");
   const out: string[] = [
     ``,
     `<b>━━ 🏁 القرار النهائي ${answered.length ? "(التقرير الفني + تأكيد AI)" : "(تحليل فني احترافي)"} ━━</b>`,
@@ -1425,7 +1427,15 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
   const pl = pr.plan, side = pl.side;
   const grades = (process.env.HAYO_AUTO_PRO_GRADES ?? "A").split(",").map(x => x.trim());
   const onlySpread = pl.blockers.length > 0 && pl.blockers.every(b => b.startsWith("السبريد"));
-  const gradeOk = grades.includes(pl.grade);
+  // HIGH-ACCURACY mode (default ON): only aligned strong-trend continuation setups —
+  // the lab showed this is the one regime with a measured directional edge. Set
+  // HAYO_AUTO_HIGH_ACCURACY=0 to also allow ordinary grade-A/B signals.
+  const hiAccMode = (process.env.HAYO_AUTO_HIGH_ACCURACY ?? "1") !== "0";
+  const gradeOk = grades.includes(pl.grade) && (!hiAccMode || pl.highAccuracy);
+  if (hiAccMode && !pl.highAccuracy && pl.side && pl.action !== "WAIT") {
+    summary.lines.push(`🎯 ${label}: ليست إشارة دقة عالية (${pl.setup === "reversal" ? "عكس الاتجاه الأعلى" : pl.setup === "range" ? "سوق عرضي" : `تقييم ${pl.grade}`}) — لا تُرسَل`);
+    return none;
+  }
   let forexOk = !!side && pl.action !== "WAIT" && gradeOk;
   // binary needs an entry NOW: not a stop beyond a level (pending), not a wait for a pullback
   const immediate = pl.entryType === "market" || pl.entryType === "range";
@@ -1477,7 +1487,8 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
     ? `🎰 <b>ثنائي:</b> ${isBuy ? "CALL" : "PUT"} الآن — <b>${n} ${n === 1 ? "شمعة" : "شموع"}</b> (${n * tfMin} د)`
     : `🎰 ثنائي: لا — ${escHtml(binWhy || "غير مؤهلة")}`;
   const text = [
-    `📊 <b>إشارة فنية — ${PAIRS[pair].label} ${tf}</b> | تقييم <b>${pl.grade}</b> · تلاقي ${pl.confluence}%`,
+    `📊 <b>إشارة فنية${pl.highAccuracy ? " 🎯 دقة عالية" : ""} — ${PAIRS[pair].label} ${tf}</b> | تقييم <b>${pl.grade}</b> · تلاقي ${pl.confluence}%`,
+    pl.highAccuracy ? `<i>إعداد استمرار اتجاه قوي على الأطر الأعلى — الوضع الوحيد الذي أظهر أفضلية في المختبر</i>` : "",
     isBuy ? `🟢 <b>شراء</b>` : `🔴 <b>بيع</b>`,
     binLine,
     fxLine,
