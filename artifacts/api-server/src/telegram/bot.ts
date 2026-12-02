@@ -15,6 +15,7 @@ import { weightedVerdict, WEIGHT_MODELS, type WeightedVerdict } from "../hayo/we
 import { lastBarBoxOrTrap, lastBarTrap } from "../hayo/liquidity-trap";
 import { lastBarTmaSrSignal, type TmaSrBar } from "../hayo/tma-sr-strategy";
 import { technicalVerdict, aiDecisionGates, DEFAULT_MIN_AGREEMENT, type TechVerdict, type VerdictInput } from "../hayo/tech-verdict";
+import { aiConsensus, firstNumber, MIN_AI_ANSWERS } from "../hayo/ai-consensus";
 import { lastBarFusionSignal, FUSION_HTF, fusionWarmup, normalizeFusion, DEFAULT_FUSION, FUSION_LIMITS, type FusionBar, type FusionSettings } from "../hayo/hayo-fusion";
 import { decideSignal, trapAgreement, TRAP_POLICY, WEIGHTS_MIN_GRADE, minGradeFor, setFastGradeOverride, type MinGrade } from "../hayo/signal-policy";
 import { runRecentBacktest, winRate, netStakes, margin95, type BacktestResult } from "../hayo/recent-backtest";
@@ -1067,25 +1068,8 @@ async function sendChartPhoto(bot: TelegramBot, chatId: number, png: Buffer | nu
 // means no clear agreement → "SPLIT" (treated as wait). Each model has already
 // seen ALL the indicator/strategy/filter data (and the chart, if it has vision),
 // so this is where everything converges.
-export function aiConsensus(aiResults: any[]): { label: "BUY" | "SELL" | "HOLD" | "SPLIT"; votes: number; answered: number; avgConf: number; buys: number; sells: number; holds: number } {
-  const answered = aiResults.filter((r: any) => r.signal === "BUY" || r.signal === "SELL" || r.signal === "HOLD");
-  const buys = answered.filter((r: any) => r.signal === "BUY").length;
-  const sells = answered.filter((r: any) => r.signal === "SELL").length;
-  const holds = answered.length - buys - sells;
-  const n = answered.length;
-  const top = Math.max(buys, sells, holds);
-  const leaders = ([["BUY", buys], ["SELL", sells], ["HOLD", holds]] as const).filter(([, v]) => v === top);
-  const label: "BUY" | "SELL" | "HOLD" | "SPLIT" = n === 0 ? "HOLD" : leaders.length > 1 ? "SPLIT" : leaders[0][0];
-  const voters = label === "SPLIT" ? answered : answered.filter((r: any) => r.signal === label);
-  const avgConf = voters.length ? Math.round(voters.reduce((a: number, r: any) => a + r.confidence, 0) / voters.length) : 0;
-  return { label, votes: label === "SPLIT" ? 0 : voters.length, answered: n, avgConf, buys, sells, holds };
-}
-
-/** First number in an AI level string ("83910 - 83920" → 83910); NaN if none. */
-function firstNumber(v: unknown): number {
-  const m = String(v ?? "").replace(/,/g, "").match(/-?\d+(\.\d+)?/);
-  return m ? parseFloat(m[0]) : NaN;
-}
+// aiConsensus + firstNumber now live in hayo/ai-consensus.ts (shared verbatim
+// with the web page so both surfaces vote identically) — imported above.
 
 const MIN_RR = 1.5;          // minimum reward:risk for levels we publish
 /** Direction of the higher-timeframe bias line built by computeHtfBias: 1 up, -1 down, 0 flat/unknown. */
@@ -1093,8 +1077,7 @@ function htfDirOf(text: unknown): 1 | -1 | 0 {
   const t = String(text ?? "");
   return t.includes("📈 صاعد") ? 1 : t.includes("📉 هابط") ? -1 : 0;
 }
-// Minimum AI models that must actually answer before an AI decision is trusted.
-const MIN_AI_ANSWERS = Math.max(1, Number(process.env.HAYO_MIN_AI_ANSWERS ?? 2));
+// MIN_AI_ANSWERS now lives in hayo/ai-consensus.ts (shared with the web) — imported above.
 // Spread cost (% of a 1.5×ATR stop) at which a trade is blocked. Env-tunable;
 // HAYO_COST_BLOCK_PCT=0 disables the gate (the cost line is still shown).
 const COST_BLOCK_PCT = Number(process.env.HAYO_COST_BLOCK_PCT ?? 25);

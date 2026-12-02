@@ -13,7 +13,8 @@ import {
   calcWilliamsR, calcPivotPoints, calcADX, calcStrategies, calcFilters, spreadCostPct, toUtcMs,
   type StrategySignal, type FilterResult,
 } from "./market-analysis";
-import { technicalVerdict as unifiedVerdict } from "./tech-verdict";
+import { technicalVerdict as unifiedVerdict, aiDecisionGates, type VerdictInput } from "./tech-verdict";
+import { aiConsensus, aiLevelsProblem, MIN_AI_ANSWERS, type AiConsensus } from "./ai-consensus";
 import { decide, type TechDecision } from "./tech-decision";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "./pro-analysis";
 import { fxSpread } from "./fx-sim";
@@ -4267,7 +4268,7 @@ ${scanSummary}
         const [tdRes, newsRes, htfRes, adjHiRes, adjLoRes, dailyRes] = await Promise.allSettled([
           fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${input.timeframe}&outputsize=${input.timeframe === "1min" || input.timeframe === "5min" ? 900 : 450}&apikey=__API_KEY__`),
           fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.json",
-            { signal: AbortSignal.timeout(8000) }).then(r => r.json()).catch(() => []),
+            { signal: AbortSignal.timeout(8000) }).then(r => r.json()).catch(() => null),
           fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htfInterval}&outputsize=60&apikey=__API_KEY__`).catch(() => null),
           adj.higher ? tdSeries(adj.higher, 300) : Promise.resolve(null),
           adj.lower ? tdSeries(adj.lower, 300) : Promise.resolve(null),
@@ -4293,8 +4294,9 @@ ${scanSummary}
           minutesUntil: number | null;
           dangerZone: boolean;      // within ±15min of a high-impact release
           cautionZone: boolean;     // within ±60min of a high-impact release
+          newsUnavailable: boolean; // the economic-calendar feed failed → filter is BLIND, not "clear"
           label: string;
-        } = { nextHighImpact: null, minutesUntil: null, dangerZone: false, cautionZone: false, label: "لا أخبار عالية التأثير وشيكة" };
+        } = { nextHighImpact: null, minutesUntil: null, dangerZone: false, cautionZone: false, newsUnavailable: false, label: "لا أخبار عالية التأثير وشيكة" };
         if (newsRes.status === "fulfilled" && Array.isArray(newsRes.value)) {
           const now = new Date();
           const parseWhen = (e: any): number => {
@@ -4375,6 +4377,14 @@ ${scanSummary}
                 ? "⚠️ تعليمات: خفّض الثقة ومستوى المخاطرة، ووسّع وقف الخسارة قليلاً لاحتساب تقلّب الخبر."
                 : "✅ لا خبر عالي التأثير وشيك — التوقيت مناسب من ناحية الأخبار.");
           }
+        } else {
+          // The economic-calendar feed failed to load. Do NOT silently assume
+          // "no news" (the old behaviour hid the ±15min HOLD protection on any
+          // fetch error). Flag the filter as BLIND so confidence is cut and the
+          // user is told the news gate could not run.
+          newsRisk.newsUnavailable = true;
+          newsRisk.label = "⚠️ تعذّر تحميل تقويم الأخبار — فلتر الأخبار غير فعّال (تحقّق يدوياً من الأخبار قبل الدخول)";
+          newsContext = `\n\n📰 الأخبار الاقتصادية: ⚠️ تعذّر تحميل التقويم الاقتصادي — لا يمكن التأكد من عدم وجود خبر عالي التأثير وشيك. عامل الإشارة بحذر إضافي.`;
         }
 
         // Parse candles (TwelveData returns newest first, reverse to oldest-first)
@@ -4433,9 +4443,13 @@ ${scanSummary}
         const pivots = calcPivotPoints(highs, lows, closes, candles.map((c: any) => c.datetime));
         const adx   = calcADX(highs, lows, closes);
 
-        // Calculate strategies and filters
+        // Calculate strategies and filters. Both gate on the SAME price basis —
+        // the last CLOSED candle's close — so the no-AI section is reproducible
+        // and the filters never disagree with the strategies because a live tick
+        // drifted between them (the live `currentPrice` is used only for display,
+        // the decision levels and the AI context).
         const strategySignals = calcStrategies(closes, highs, lows, sma20, sma50, sma200, rsi, macd, bb, atr, stoch, williamsR, adx, pivots, opens, volumes);
-        const filterResults   = calcFilters(currentPrice, sma20, sma50, sma200, rsi, atr, closes, { highs, lows, market24x7: input.pair === "BTCUSD" || input.pair === "ETHUSD" });
+        const filterResults   = calcFilters(lastClose, sma20, sma50, sma200, rsi, atr, closes, { highs, lows, market24x7: input.pair === "BTCUSD" || input.pair === "ETHUSD" });
 
         // Strategy consensus
         const buySigs  = strategySignals.filter(s => s.signal === "BUY").length;
@@ -4485,6 +4499,10 @@ ${scanSummary}
           }
           if (!newsRisk.dangerZone && newsRisk.cautionZone) {
             confidence = Math.round(confidence * 0.7);
+            reasons.unshift(`⚠️ ${newsRisk.label}`);
+          }
+          if (newsRisk.newsUnavailable) {
+            confidence = Math.round(confidence * 0.8);
             reasons.unshift(`⚠️ ${newsRisk.label}`);
           }
           for (const b of blockers.slice().reverse()) reasons.unshift(`⛔ ${b}`);
@@ -4589,7 +4607,9 @@ ${decision.families.map(f => `  - ${f.name}: ${f.text}`).join("\n")}
 ${proReport ? `\n${proReportText(proReport)}\n` : ""}
 ملاحظة: الاتجاه الرئيسي ${trendFilter?.allowsBuy ? "📈 صاعد" : "📉 هابط"} — ${trendFilter?.allowsBuy ? "يفضّل الشراء" : "يفضّل البيع"}.`.trim();
 
-        const systemPrompt = `أنت محلل أسواق مالية خبير ومتخصص في الفوركس والذهب والعملات الرقمية. ستحصل على تحليل شامل يتضمن مؤشرات تقنية متقدمة + إشارات من 15 استراتيجية تداول (منها بنية السوق وفيبوناتشي والدايفرجنس ونماذج الشموع) + نتائج فلاتر تأكيد + انحياز الإطار الأعلى (MTF) + فلتر أخبار حي + حُكم فني آلي.
+        const systemPrompt = `أنت محلل أسواق مالية خبير ومتخصص في الفوركس والذهب والعملات الرقمية. ستحصل على تحليل شامل يتضمن مؤشرات تقنية متقدمة + إشارات من 16 استراتيجية تداول (منها بنية السوق وفيبوناتشي والدايفرجنس ونماذج الشموع) + نتائج فلاتر تأكيد + انحياز الإطار الأعلى (MTF) + فلتر أخبار حي + حُكم فني آلي.
+
+⚠️ مهم: كوّن قراءتك المستقلة من الأدلة الخام (المؤشرات والبنية والمستويات) أولاً، ثم قارنها بقرار المنصة. مخالفة قرار المنصة مسموحة ومطلوبة إذا كان للأدلة ما يبرّرها — أنت لست هنا لتصديق المنصة بل لمراجعتها. إذا اتفقت الأدلة مع المنصة فأكّد، وإلا فاشرح الخلاف بدقة.
 
 دورك: كبير محللين في مكتب تداول مؤسسي. أمامك "التقرير الفني الاحترافي للمنصة" (تحليل الأطر الزمنية من الأعلى للأدنى، بنية السوق، المستويات المجمّعة، السيناريوهات، وخطة صفقة بتقييم A/B/C).
 راجع التقرير بعين ناقدة ثم أعطِ رأيك المستقل:
@@ -4608,11 +4628,11 @@ ${proReport ? `\n${proReportText(proReport)}\n` : ""}
   "signal": "BUY" أو "SELL" أو "HOLD",
   "confidence": رقم من 0 إلى 100,
   "reasoning": "تحليل مهني 5-7 جمل: الصورة على الأطر الأعلى، بنية السوق الحالية، المستويات الحاسمة بالأرقام، السيناريو المرجّح والبديل، ما الذي يلغي الفكرة، والأخبار",
-  "entryZone": "مستوى الدخول المقترح",
-  "stopLoss": "وقف الخسارة",
-  "takeProfit": "جني الأرباح",
+  "entryZone": "مستوى الدخول المقترح (رقم صريح)",
+  "stopLoss": "وقف الخسارة (رقم صريح — أسفل الدخول للشراء، أعلاه للبيع)",
+  "takeProfit": "جني الأرباح (رقم صريح — فوق الدخول للشراء، تحته للبيع)",
   "risk": "LOW" أو "MEDIUM" أو "HIGH",
-  "riskReward": "نسبة المخاطرة:العائد مثل 1:2.5"
+  "riskReward": "نسبة المخاطرة:العائد مثل 1:2.5 (يجب ألا تقل عن 1:1.5 حتى الهدف)"
 }
 
 لا تُرجع أي نص خارج JSON. هذا تحليل تعليمي فقط.`;
@@ -4665,6 +4685,68 @@ ${proReport ? `\n${proReportText(proReport)}\n` : ""}
           })
         );
 
+        // ── Normalise AI results (one object per provider, rejections included) ──
+        const aiResultsWebRaw = settled.map((r, i) => {
+          if (r.status === "fulfilled") return r.value as any;
+          return {
+            provider: providers[i], providerName: PROVIDER_CONFIGS[providers[i]].name,
+            icon: PROVIDER_CONFIGS[providers[i]].icon, color: PROVIDER_CONFIGS[providers[i]].color,
+            signal: "HOLD" as "BUY" | "SELL" | "HOLD", confidence: 0, reasoning: (r.reason as Error).message,
+            entryZone: "-", stopLoss: "-", takeProfit: "-", risk: "LOW" as "LOW" | "MEDIUM" | "HIGH",
+            duration: 0, available: false, error: (r.reason as Error).message,
+          };
+        });
+
+        // ── AI verification gates — the SAME facts the Telegram bot enforces
+        // (tech-verdict.aiDecisionGates): an AI vote is only a CONFIRMATION of the
+        // technical evidence, inside the live news / volatility / session / main-
+        // trend / higher-timeframe gates. The web page used to return the raw AI
+        // opinions ungated; now a model whose side contradicts the evidence (or
+        // hits a hard gate, or whose own entry/stop/target are incoherent) is
+        // shown as HOLD with the blocking reasons — identical to the bot.
+        const vin: VerdictInput = {
+          strategies: strategySignals, filters: filterResults, adx,
+          htfDir: htf.bias === "BUY" ? 1 : htf.bias === "SELL" ? -1 : 0,
+          newsDanger: newsRisk.dangerZone ? newsRisk.label : null,
+          poorData: dataQuality && !dataQuality.usable ? `${dataQuality.note} — ${dataSource}` : null,
+        };
+        const calibratedActive = decision?.source === "calibrated";
+        const aiResultsWeb = aiResultsWebRaw.map(res => {
+          const r: any = { ...res, originalSignal: res.signal, gated: false, gateReasons: [] as string[] };
+          if (!res.available || res.signal === "HOLD") return r;
+          const dir = res.signal as "BUY" | "SELL";
+          const gateReasons: string[] = [];
+          if (calibratedActive && decision) {
+            if (decision.direction === "HOLD") gateReasons.push(decision.blockers[0] ?? "القرار المُعايَر: انتظار");
+            else if (dir !== decision.direction) gateReasons.push(`يخالف قرار النموذج المُعايَر (${decision.direction === "BUY" ? "شراء" : "بيع"})`);
+          } else if (v0) {
+            gateReasons.push(...aiDecisionGates(v0, dir, vin));
+          }
+          const lvlProblem = aiLevelsProblem(dir, res.entryZone, res.stopLoss, res.takeProfit);
+          if (lvlProblem) gateReasons.push(`مستويات غير متسقة: ${lvlProblem}`);
+          if (gateReasons.length) {
+            r.gated = true; r.gateReasons = gateReasons;
+            r.signal = "HOLD";
+            r.confidence = Math.min(res.confidence, 30);
+            r.reasoning = `⛔ قُيّد إلى انتظار: ${gateReasons.join(" | ")}\n\n${res.reasoning}`;
+          }
+          return r;
+        });
+
+        // ── Combined AI consensus (over the GATED votes) + whether it agrees
+        // with the platform's technical decision. One number instead of three.
+        const ai = aiConsensus(aiResultsWeb);
+        const techDir = decision?.direction ?? technicalVerdict.direction;
+        const aiConsensusWeb: AiConsensus & { matchesTech: boolean; enoughModels: boolean; note: string } = {
+          ...ai,
+          matchesTech: ai.label !== "SPLIT" && ai.label === techDir,
+          enoughModels: ai.answered >= MIN_AI_ANSWERS,
+          note: ai.answered === 0 ? "لم يستجب أي نموذج AI (تحقّق من المفاتيح/الرصيد)"
+            : ai.answered < MIN_AI_ANSWERS ? `استجاب ${ai.answered} نموذج فقط — التوافق يحتاج ${MIN_AI_ANSWERS} على الأقل (استشاري فقط)`
+            : ai.label === "SPLIT" ? "النماذج منقسمة — لا توافق كافٍ (انتظار)"
+            : `${ai.votes}/${ai.answered} نماذج تتفق على ${ai.label === "BUY" ? "الشراء" : ai.label === "SELL" ? "البيع" : "الانتظار"} — ${ai.label === techDir ? "مطابق لقرار المنصة ✅" : "مخالف لقرار المنصة ⚠️"}`,
+        };
+
         return {
           pair: input.pair,
           timeframe: input.timeframe,
@@ -4689,16 +4771,8 @@ ${proReport ? `\n${proReportText(proReport)}\n` : ""}
           technicalVerdict,
           decision,
           proReport,
-          results: settled.map((r, i) => {
-            if (r.status === "fulfilled") return r.value;
-            return {
-              provider: providers[i], providerName: PROVIDER_CONFIGS[providers[i]].name,
-              icon: PROVIDER_CONFIGS[providers[i]].icon, color: PROVIDER_CONFIGS[providers[i]].color,
-              signal: "HOLD" as const, confidence: 0, reasoning: (r.reason as Error).message,
-              entryZone: "-", stopLoss: "-", takeProfit: "-", risk: "LOW" as const,
-              duration: 0, available: false, error: (r.reason as Error).message,
-            };
-          }),
+          results: aiResultsWeb,
+          aiConsensus: aiConsensusWeb,
         };
       }),
 

@@ -39,6 +39,12 @@ interface AnalysisResult {
   duration: number;
   available: boolean;
   error: string | null;
+  /** Server-side verification gates (same as the Telegram bot): the model's raw
+   *  side was overridden to HOLD because it contradicted the technical evidence,
+   *  hit a hard gate (news/volatility/session/trend), or gave incoherent levels. */
+  gated?: boolean;
+  gateReasons?: string[];
+  originalSignal?: "BUY" | "SELL" | "HOLD";
 }
 
 interface StrategySignal {
@@ -139,6 +145,14 @@ interface TradingData {
     blockers?: string[];
   };
   results: AnalysisResult[];
+  /** Combined vote across the 3 AI models (after gates), and whether it agrees
+   *  with the platform's technical decision. */
+  aiConsensus?: {
+    label: "BUY" | "SELL" | "HOLD" | "SPLIT";
+    votes: number; answered: number; avgConf: number;
+    buys: number; sells: number; holds: number;
+    matchesTech: boolean; enoughModels: boolean; note: string;
+  };
 }
 
 // ─── Currency Pairs & Timeframes ──────────────────────────────────────
@@ -682,7 +696,7 @@ function StrategyPanel({ signals }: { signals: StrategySignal[] }) {
         <div className="flex items-center gap-2">
           <Target className="w-5 h-5 text-violet-400" />
           <h3 className="font-bold text-base text-white">إشارات الاستراتيجيات</h3>
-          <span className="text-xs text-white/40">(15 استراتيجية)</span>
+          <span className="text-xs text-white/40">(16 استراتيجية)</span>
         </div>
         <div className="flex items-center gap-2 text-sm flex-wrap">
           <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-medium">{buys} شراء</span>
@@ -710,7 +724,7 @@ function StrategyPanel({ signals }: { signals: StrategySignal[] }) {
           consensus === "SELL" ? "bg-red-500/20 text-red-400" :
           "bg-amber-500/20 text-amber-400"
         }`}>
-          {consensus === "BUY" ? "توافق: شراء" : consensus === "SELL" ? "توافق: بيع" : "توافق: محايد"}
+          {consensus === "BUY" ? "أغلبية بسيطة: شراء" : consensus === "SELL" ? "أغلبية بسيطة: بيع" : "أغلبية بسيطة: محايد"}
         </span>
       </div>
 
@@ -918,6 +932,19 @@ function ModelCard({ provider, result, isLoading }: {
 
       {result && isAvailable && !isLoading && (
         <div className="space-y-3">
+          {result.gated && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-300 space-y-1">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <Shield className="w-3.5 h-3.5" />
+                قُيّد إلى انتظار — رأي النموذج كان{" "}
+                {result.originalSignal === "BUY" ? "شراء" : result.originalSignal === "SELL" ? "بيع" : "—"}
+              </div>
+              <ul className="list-disc pr-4 space-y-0.5 text-amber-200/80">
+                {(result.gateReasons ?? []).map((g, i) => <li key={i}>{g}</li>)}
+              </ul>
+              <div className="text-[10px] text-amber-200/50">AI يؤكّد التحليل الفني ولا يفتح صفقة تخالفه (نفس قاعدة البوت).</div>
+            </div>
+          )}
           <div className="space-y-1">
             <div className="flex justify-between text-xs text-muted-foreground">
               <span>مستوى الثقة</span>
@@ -1804,7 +1831,7 @@ export default function TradingAnalysis() {
           <BarChart3 className="w-5 h-5 text-emerald-400" />
           <span className="font-bold text-sm">محلل الأسواق المالية</span>
           <span className="text-xs bg-emerald-400/10 text-emerald-400 px-2 py-0.5 rounded-full">AI × 3</span>
-          <span className="text-xs bg-violet-400/10 text-violet-400 px-2 py-0.5 rounded-full">15 استراتيجية</span>
+          <span className="text-xs bg-violet-400/10 text-violet-400 px-2 py-0.5 rounded-full">16 استراتيجية</span>
           <span className="text-xs bg-blue-400/10 text-blue-400 px-2 py-0.5 rounded-full">5 فلاتر</span>
         </div>
         <div className="text-xs text-muted-foreground hidden sm:flex items-center gap-1">
@@ -1920,7 +1947,7 @@ export default function TradingAnalysis() {
                 </div>
                 <h2 className="font-bold text-base">محلل الأسواق بـ AI × 3</h2>
                 <p className="text-muted-foreground text-xs leading-relaxed">
-                  15 استراتيجية + 5 فلاتر (4 تقنية + الأخبار) + 3 نماذج AI + إشارات تلقائية
+                  16 استراتيجية + 5 فلاتر (4 تقنية + الأخبار) + 3 نماذج AI + إشارات تلقائية
                 </p>
                 <div className="grid grid-cols-3 gap-1.5 text-xs">
                   <div className="bg-violet-500/10 border border-violet-500/20 rounded-lg p-1.5 text-violet-400 text-center">🟣 Claude Opus 4</div>
@@ -1942,7 +1969,7 @@ export default function TradingAnalysis() {
                 <Loader2 className="w-8 h-8 animate-spin text-emerald-400" />
                 <div className="text-sm font-medium">يجري التحليل...</div>
                 <div className="text-xs text-muted-foreground text-center">
-                  15 استراتيجية + 5 فلاتر + 3 نماذج AI + أخبار اقتصادية
+                  16 استراتيجية + 5 فلاتر + 3 نماذج AI + أخبار اقتصادية
                 </div>
               </div>
             )}
