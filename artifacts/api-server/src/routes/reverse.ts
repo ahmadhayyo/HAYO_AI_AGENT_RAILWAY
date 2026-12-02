@@ -648,6 +648,40 @@ router.get("/check-tools", async (_req: Request, res: Response) => {
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
+// Live Firebase audit — forwards a Firebase project id to the owner's local
+// audit agent (exposed through a tunnel). The agent URL comes ONLY from the
+// environment (NGROK_LIVE_AUDIT_URL); nothing is sent anywhere when it is unset.
+router.post("/cloud-pentest/live-audit", async (req: Request, res: Response) => {
+  const projectId = String((req.body as { project_id?: unknown })?.project_id ?? "").trim();
+  if (!/^[a-z0-9][a-z0-9-]{4,62}$/.test(projectId)) {
+    res.status(400).json({ success: false, error: "معرّف مشروع Firebase غير صالح (أحرف صغيرة وأرقام وشرطات فقط)" });
+    return;
+  }
+  const agentUrl = (process.env.NGROK_LIVE_AUDIT_URL ?? "").trim().replace(/\/+$/, "");
+  if (!/^https:\/\//.test(agentUrl)) {
+    res.status(503).json({ success: false, error: "الوكيل المحلي غير مُعدّ: اضبط NGROK_LIVE_AUDIT_URL (https://…) في متغيرات الخادم" });
+    return;
+  }
+  try {
+    const r = await fetch(`${agentUrl}/firebase-audit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "ngrok-skip-browser-warning": "true" },
+      body: JSON.stringify({ project_id: projectId }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const text = await r.text();
+    let data: unknown;
+    try { data = JSON.parse(text); } catch { data = null; }
+    if (!r.ok || data === null) {
+      res.status(502).json({ success: false, error: `الوكيل المحلي ردّ ${r.status}${data === null ? " بردّ غير JSON" : ""}` });
+      return;
+    }
+    res.json(data);
+  } catch (e: any) {
+    res.status(502).json({ success: false, error: e?.name === "TimeoutError" ? "انتهت مهلة الوكيل المحلي (120 ث)" : `تعذّر الاتصال بالوكيل المحلي: ${e?.message ?? e}` });
+  }
+});
+
 router.post("/cloud-pentest", async (req: Request, res: Response) => {
   extendTimeout(req, res, 600_000);
   const { sessionId } = req.body as { sessionId: string };
