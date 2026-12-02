@@ -869,7 +869,9 @@ function proTopLines(pair: string, d: any, aiResults: any[], news: NewsEvent[]):
   const out: string[] = [
     ``,
     `<b>━━ 🏁 القرار النهائي ${answered.length ? "(التقرير الفني + تأكيد AI)" : "(تحليل فني احترافي)"} ━━</b>`,
-    `${head}${pl.grade !== "—" ? ` | تقييم <b>${pl.grade}</b> · تلاقي ${pl.confluence}%` : ""}`,
+    rec.dir === "HOLD" && pl.grade !== "—" && rec.blockers.length
+      ? `${head}\n<i>الإعداد الفني نفسه جيد (تقييم ${pl.grade}، تلاقي ${pl.confluence}%) لكن الدخول ممنوع الآن للسبب التالي:</i>`
+      : `${head}${pl.grade !== "—" ? ` | تقييم <b>${pl.grade}</b> · تلاقي ${pl.confluence}%` : ""}`,
   ];
   if (rec.dir === "HOLD") out.push(`⛔ <i>${escHtml(rec.blockers[0] ?? pl.entryLabel)}</i>`);
   if (pl.sl !== null && pl.tps.length) {
@@ -892,7 +894,7 @@ function proTopLines(pair: string, d: any, aiResults: any[], news: NewsEvent[]):
   for (const t of r.timeframes)
     out.push(`${t.trend === 1 ? "📈" : t.trend === -1 ? "📉" : "↔️"} <b>${t.role ? `${t.role} ` : ""}${t.tf}</b>: ${t.trendLabel} ${t.strength} — ${escHtml(t.structure)} | RSI ${t.rsi.toFixed(0)} | ADX ${t.adx.toFixed(0)} | MACD ${t.macd}`);
   out.push(`🏗️ ${escHtml(r.structure.phase)} — ${escHtml(r.structure.event)}`);
-  for (const tl of r.trendlines) out.push(`📐 ${escHtml(tl.label)}: الآن <code>${f(tl.now)}</code> (${tl.touches} لمسات${tl.broken ? `، كُسر قبل ${tl.brokeBarsAgo} شمعة` : ""})`);
+  for (const tl of r.trendlines) out.push(`📐 ${escHtml(tl.label)}: الآن <code>${f(tl.now)}</code> (${tl.touches} لمسات${tl.broken ? (tl.brokeBarsAgo ? `، كُسر قبل ${tl.brokeBarsAgo} شمعة` : "، كُسر على الشمعة الأخيرة") : ""})`);
   const lv = (l: ProReport["supports"][number]) => `<code>${f(l.price)}</code> ${"★".repeat(l.strength)} ${escHtml(l.kinds.slice(0, 2).join("، "))}`;
   if (r.resistances.length) out.push(`🔴 <b>مقاومات:</b> ${r.resistances.slice(0, 3).map(lv).join(" | ")}`);
   if (r.supports.length) out.push(`🟢 <b>دعوم:</b> ${r.supports.slice(0, 3).map(lv).join(" | ")}`);
@@ -901,12 +903,25 @@ function proTopLines(pair: string, d: any, aiResults: any[], news: NewsEvent[]):
   out.push(`🌊 ${r.volatility.regime} — ATR <code>${f(r.volatility.atr)}</code>${r.volatility.adrUsedPct !== null ? ` — قطع ${r.volatility.adrUsedPct}% من مداه اليومي` : ""}`);
   for (const x of r.risks) out.push(`⚠️ ${escHtml(x)}`);
   out.push(`<i>التقييم A/B/C = تلاقي العوامل، وليس احتمال ربح مضموناً. مخاطرة 1–2% من الرصيد.</i>`);
-  out.push(``, `<b>━━ 🔬 التفاصيل: المؤشرات والاستراتيجيات ━━</b>`);
   return out;
 }
 
 function buildQuickMsg(pair: string, tf: string, d: Awaited<ReturnType<typeof fetchMarket>>, news: NewsEvent[] = [], journalLine = "", header = "") {
   const p = PAIRS[pair];
+  if ((d as any).proReport && !(d as any).binary) {
+    // ONE result: the final decision and the professional report — no second
+    // verdict from the 16 strategies / filters.
+    return [
+      ...(header ? [header] : []),
+      `${p.flag} <b>${p.label}</b> | <code>${tf}</code>`,
+      priceLine(d),
+      dataLine(d),
+      ...proTopLines(pair, d, [], news),
+      ...(journalLine ? [``, journalLine] : []),
+      ``,
+      `<i>⚠️ للأغراض التعليمية فقط</i>`,
+    ].join("\n");
+  }
   const buys  = d.strategies.filter(s=>s.signal==="BUY").length;
   const sells = d.strategies.filter(s=>s.signal==="SELL").length;
   const neutrals = d.strategies.length - buys - sells;
@@ -1551,12 +1566,16 @@ function buildAIMsg(
         : `🟢 أقرب خبر عالي التأثير: ${nextHigh.currency} ${nextHigh.title}${fmtCd(nextHigh.minutesUntil)}`)
     : "";
 
+  const hasPro = !!(d as any).proReport && !(d as any).binary;
   return [
     isAutoSignal ? `🔔 <b>إشارة تلقائية!</b>` : "",
     `${p.flag} <b>تحليل AI كامل — ${p.label}</b> | <code>${tf}</code>`,
     priceLine(d),
     dataLine(d),
     ...proTopLines(pair, d, aiResults, news),
+    // With the professional report the message carries ONE result: no second
+    // decision from the 16 strategies / filters below.
+    ...(hasPro ? [] : [
     ``,
     `<b>━━ 📊 المؤشرات ━━</b>`,
     `RSI <code>${d.RSI.toFixed(1)}</code> ${d.RSI<30?"🔴 ذروة بيع":d.RSI>70?"🟢 ذروة شراء":"⚪"} | MACD ${d.MACD.macd>d.MACD.signal?"✅ صاعد":"❌ هابط"}`,
@@ -1579,6 +1598,7 @@ function buildAIMsg(
       ``,
       `📰 أخبار متوسطة: ${news.map(e=>e.currency+"—"+e.title.slice(0,22)+fmtCd(e.minutesUntil)).join(" | ")}`,
     ] : []),
+    ]),
     ``,
     `<b>━━ 🤖 الذكاء الاصطناعي (${aiResults.length} نماذج — ${aiResults.filter((r:any)=>r.sawChart).length} قرأت الشارت 👁️) ━━</b>`,
     ...aiResults.map((r:any)=>r.signal==="ERROR"
@@ -1590,11 +1610,13 @@ function buildAIMsg(
           `   🎯 دخول <code>${escHtml(r.entry)}</code> | SL <code>${escHtml(r.sl)}</code> | TP <code>${escHtml(r.tp)}</code>`,
         ].join("\n")
     ),
+    ...(hasPro ? [] : [
     ``,
     `┌────────────────────────────────┐`,
     `│  AI توافق: ${aiCons.padEnd(10)} ${ai.votes}/${ai.answered} | ثقة: ${avgConf}%  │`,
     `└────────────────────────────────┘`,
     ...buildRecommendation(pair, d, aiResults, news),
+    ]),
     journalLine,
     ``,
     `<i>⚠️ للأغراض التعليمية فقط — ليس توصية مالية</i>`,

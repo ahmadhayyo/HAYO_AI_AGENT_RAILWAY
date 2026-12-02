@@ -367,7 +367,8 @@ export function buildProReport(inp: {
     // targets on real levels ahead, at least 1R / 1.8R / 2.8R
     const ahead = against.filter(l => d * (l.price - entry) > 0.3 * atr).map(l => l.price);
     const pick = (minR: number, after: number) => {
-      const lv = ahead.find(p => d * (p - entry) >= minR * dist && d * (p - after) > 0.3 * atr);
+      // a real level between minR and minR+1.5 R; a far level is not a realistic target
+      const lv = ahead.find(p => d * (p - entry) >= minR * dist && d * (p - entry) <= (minR + 1.5) * dist && d * (p - after) > 0.3 * atr);
       return lv ?? entry + d * Math.max(minR, d * (after - entry) / dist + 0.8) * dist;
     };
     const tp1 = pick(1, entry), tp2 = pick(1.8, tp1), tp3 = pick(2.8, tp2);
@@ -399,8 +400,8 @@ export function buildProReport(inp: {
       if (!tl.broken && withTrade && !behind) cons.push(`السعر اخترق ${tl.label} عند ${f(tl.now)} — الخط لم يعد يدعم الصفقة`);
       if (!tl.broken && !withTrade && !behind && tl.distAtr <= 1.0) cons.push(`${tl.label} ${d === 1 ? "فوق" : "تحت"} السعر عند ${f(tl.now)} (${tl.touches} لمسات)`);
       if (!tl.broken && !withTrade && behind) pros.push(`السعر تجاوز ${tl.label} عند ${f(tl.now)}`);
-      if (tl.broken && !withTrade && (tl.brokeBarsAgo ?? 99) <= 5) pros.push(`كسر ${tl.label.replace("خط اتجاه مكسور", "خط الاتجاه")} قبل ${tl.brokeBarsAgo} شمعة`);
-      if (tl.broken && withTrade && (tl.brokeBarsAgo ?? 99) <= 5) cons.push(`كُسر ${tl.label.replace("خط اتجاه مكسور", "خط الاتجاه")} قبل ${tl.brokeBarsAgo} شمعة`);
+      if (tl.broken && !withTrade && (tl.brokeBarsAgo ?? 99) <= 5) pros.push(`كسر ${tl.label.replace("خط اتجاه مكسور", "خط الاتجاه")}${tl.brokeBarsAgo ? ` قبل ${tl.brokeBarsAgo} شمعة` : " على الشمعة الأخيرة"}`);
+      if (tl.broken && withTrade && (tl.brokeBarsAgo ?? 99) <= 5) cons.push(`كُسر ${tl.label.replace("خط اتجاه مكسور", "خط الاتجاه")}${tl.brokeBarsAgo ? ` قبل ${tl.brokeBarsAgo} شمعة` : " على الشمعة الأخيرة"}`);
     }
     // a strong level / trendline between the entry and TP1 can stop the move first
     const wall2 = against.find(l => isStrong(l) && l !== near && d * (l.price - entry) > 0.1 * atr && d * (l.price - tp1) < 0);
@@ -487,7 +488,7 @@ export function proReportText(r: ProReport): string {
     `• البنية: ${r.structure.phase} — ${r.structure.event}`,
     `• المقاومات: ${r.resistances.map(l => `${f(l.price)} (${l.kinds.join("/")}${"★".repeat(l.strength)})`).join(" | ") || "—"}`,
     `• الدعوم: ${r.supports.map(l => `${f(l.price)} (${l.kinds.join("/")}${"★".repeat(l.strength)})`).join(" | ") || "—"}`,
-    ...r.trendlines.map(t => `• ${t.label}: يمر الآن عند ${f(t.now)} (${t.touches} لمسات${t.broken ? `، كُسر قبل ${t.brokeBarsAgo} شمعة` : ""})`),
+    ...r.trendlines.map(t => `• ${t.label}: يمر الآن عند ${f(t.now)} (${t.touches} لمسات${t.broken ? (t.brokeBarsAgo ? `، كُسر قبل ${t.brokeBarsAgo} شمعة` : "، كُسر على الشمعة الأخيرة") : ""})`),
     `• الزخم: RSI ${r.momentum.rsi.toFixed(0)} (${r.momentum.rsiZone})، MACD ${r.momentum.macd}${r.momentum.divergence ? `، ${r.momentum.divergence}` : ""}`,
     `• التقلب: ${r.volatility.regime}، ATR ${f(r.volatility.atr)}${r.volatility.adrUsedPct !== null ? `، قطع ${r.volatility.adrUsedPct}% من المدى اليومي المعتاد` : ""}`,
     `• الخطة: ${r.plan.action === "WAIT" ? "انتظار" : r.plan.action === "BUY" ? (r.plan.pending ? "شراء معلّق" : "شراء") : (r.plan.pending ? "بيع معلّق" : "بيع")} (تقييم ${r.plan.grade}، تلاقي ${r.plan.confluence}%) — ${r.plan.entryLabel}`,

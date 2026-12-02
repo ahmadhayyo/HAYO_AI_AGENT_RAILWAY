@@ -1168,7 +1168,7 @@ function ProReportCard({ r }: { r: ProReport }) {
           <div>📶 <b className="text-white/85">الزخم:</b> <span className="text-white/70">RSI {r.momentum.rsi.toFixed(0)} ({r.momentum.rsiZone})، MACD {r.momentum.macd}</span></div>
           {r.momentum.divergence && <div className="text-amber-200">⚠️ {r.momentum.divergence}</div>}
           {(r.trendlines ?? []).map((tl, i) => (
-            <div key={`tl${i}`}>📐 <b className="text-white/85">{tl.label}:</b> <span className="text-white/70 tabular-nums">{f(tl.now)} ({tl.touches} لمسات{tl.broken ? `، كُسر قبل ${tl.brokeBarsAgo} شمعة` : ""})</span></div>
+            <div key={`tl${i}`}>📐 <b className="text-white/85">{tl.label}:</b> <span className="text-white/70 tabular-nums">{f(tl.now)} ({tl.touches} لمسات{tl.broken ? (tl.brokeBarsAgo ? `، كُسر قبل ${tl.brokeBarsAgo} شمعة` : "، كُسر على الشمعة الأخيرة") : ""})</span></div>
           ))}
           <div>🌊 <b className="text-white/85">التقلب:</b> <span className="text-white/70">{r.volatility.regime} — ATR {f(r.volatility.atr)}{r.volatility.adrUsedPct !== null ? ` — قطع ${r.volatility.adrUsedPct}% من مداه اليومي` : ""}</span></div>
           {r.risks.map((x, i) => <div key={i} className="text-amber-200">⚠️ {x}</div>)}
@@ -1961,8 +1961,9 @@ export default function TradingAnalysis() {
               {tradingData && !analyzeMutation.isPending && tradingData.proReport && <ProReportCard r={tradingData.proReport} />}
 
               {/* Deterministic Technical Verdict — objective aggregate of all layers */}
-              {tradingData && !analyzeMutation.isPending && tradingData.technicalVerdict && (
-                <details className="rounded-2xl border border-border bg-card/40 p-2" open={!tradingData.proReport}>
+              {/* Without the professional report (older server) the rule verdict is the decision; with it, ONE decision only. */}
+              {tradingData && !analyzeMutation.isPending && tradingData.technicalVerdict && !tradingData.proReport && (
+                <details className="rounded-2xl border border-border bg-card/40 p-2" open>
                 <summary className="cursor-pointer select-none text-sm font-semibold px-2 py-1">تفاصيل: قرار القواعد الفنية والأدلة الخمس</summary>
                 <div
                   className={`rounded-xl border-2 px-4 py-4 ${
