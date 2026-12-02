@@ -23,6 +23,7 @@ import { decide, type TechDecision } from "../hayo/tech-decision";
 import { refreshCalibrations, runCalibration, calibReport, storedCalibration, activeCalibrations, CALIB_TFS, CALIB_PROFILES } from "../hayo/tech-calib";
 import { fmtR, FX_PROFILES, fxSpread } from "../hayo/fx-sim";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "../hayo/pro-analysis";
+import { runClaudeEdge, edgeReport, refreshEdge, edgeRun, edgeCell, edgeLine, edgeAllows, edgeGateMode, setEdgeGateMode, EDGE_TFS } from "../hayo/claude-edge";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
 import { loadBotSetting, saveBotSetting } from "../hayo/db";
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "../hayo/meta-model";
@@ -432,6 +433,7 @@ function tradePrice(d: any): number { return typeof d.livePrice === "number" && 
  */
 async function attachProReport(pair: string, tf: string, d: any, news: { impact: string; minutesUntil: number | null; currency: string; title: string }[] = [], opts: { binary?: boolean } = {}): Promise<void> {
   if (d?.binary && !opts.binary) return;
+  void refreshEdge();                                   // Claude Edge cell records (cached, re-read every 10 min)
   try {
     const iv = TIMEFRAMES[tf]?.interval;
     const adj = (iv && ADJACENT_TF[iv]) || { higher: null, lower: null };
@@ -891,6 +893,7 @@ function proTopLines(pair: string, d: any, aiResults: any[], news: NewsEvent[]):
     const agree = want ? answered.filter((x: any) => x.signal === want).length : 0;
     out.push(`🤖 AI: ${want ? `${agree}/${answered.length} يؤكد الخطة` : `الخطة انتظار — AI لا يفتح صفقة وحده`} (${answered.map((x: any) => `${x.icon ?? ""}${x.signal === "BUY" ? "🟢" : x.signal === "SELL" ? "🔴" : "🟡"}`).join(" ")})`);
   }
+  if (pl.grade !== "—") out.push(edgeLine(edgeCell(pair, r.tf, pl.grade), "forex"));
   out.push(`📝 <i>${escHtml(r.summary)}</i>`);
   // ── the report ─────────────────────────────────────────────
   out.push(``, `<b>━━ 📑 التقرير الفني: الأعلى ← الحالي ← الأدنى ━━</b>`);
@@ -1430,6 +1433,14 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
   const binWhy = !side ? "لا تحيّز واضح" : pl.pending ? "مستوى قوي أمام السعر — لا دخول فوري"
     : pl.entryType === "pullback" ? `السعر ممتد — انتظر ارتداداً إلى ${pl.entryFrom !== null ? d.fmt(pl.entryFrom) : "المتوسط"}` : !gradeOk ? `تقييم ${pl.grade}` : (pl.blockers.find(b => !b.startsWith("السبريد")) ?? "");
   const fxWhy = !side ? "لا تحيّز واضح" : !gradeOk ? `تقييم ${pl.grade}` : (pl.blockers[0] ?? "");
+  // Claude Edge gate: no signal from a cell that LOST money in the lab (default),
+  // or only from proven cells ("proven-only"); "off" disables the gate.
+  await refreshEdge();
+  const cell = edgeCell(pair, tf, pl.grade), gate = await edgeGateMode();
+  let edgeWhy = "";
+  if (forexOk && !edgeAllows(cell, gate, "forex")) { forexOk = false; edgeWhy = "Claude Edge: هذه الخلية خاسرة تاريخياً"; }
+  if (binaryOk && !edgeAllows(cell, gate, "binary")) { binaryOk = false; edgeWhy = "Claude Edge: هذه الخلية خاسرة تاريخياً"; }
+  if (!forexOk && !binaryOk && edgeWhy) { summary.lines.push(`🧪 ${label}: ${edgeWhy} (تقييم ${pl.grade})`); return none; }
   if (!forexOk && !binaryOk) {
     summary.lines.push(`➖ ${label}: ${escHtml(pl.blockers[0] ?? (pl.grade === "—" ? (pl.cons[0] ?? "لا تلاقٍ كافٍ") : `تقييم ${pl.grade}${pl.pending ? " (أمر معلّق)" : ""} أقل من المطلوب`))}`);
     return none;
@@ -1468,6 +1479,8 @@ async function sendProAutoSignal(bot: TelegramBot, chatId: number, o: {
     `✅ ${pl.pros.slice(0, 3).map(escHtml).join(" • ")}`,
     ...(pl.cons.length ? [`⚠️ ${pl.cons.slice(0, 2).map(escHtml).join(" • ")}`] : []),
     ...(aiLine ? [aiLine] : []),
+    ...(forexOk ? [edgeLine(cell, "forex")] : []),
+    ...(binaryOk ? [edgeLine(cell, "binary")] : []),
   ].join("\n");
   const full = buildQuickMsg(pair, tf, d, news, await journalStatsLine("pro"), `🔔 <b>إشارة تلقائية — التحليل الكامل</b>`);
   const id = storeDetails(full, null, `${PAIRS[pair].label} ${tf}`);
@@ -3301,6 +3314,55 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
     } catch (e: any) {
       console.warn("[Calib] error:", e?.message);
       try { await bot.sendMessage(chatId, `❌ فشلت المعايرة: ${e?.message ?? e}`); } catch {}
+    } finally { backtestRunning = false; techBacktestStop = false; }
+  });
+  // /claude_edge [TF | gate off|on|proven] — the edge lab (claude-edge.ts)
+  bot.onText(/^\/claude_edge\b(.*)$/, async (msg, match) => {
+    const chatId = msg.chat.id;
+    if (!isOwner(chatId)) return;
+    const args = (match?.[1] ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (args[0] === "gate") {
+      const m = args[1] === "off" ? "off" : args[1] === "proven" ? "proven-only" : "block-losing";
+      await setEdgeGateMode(m);
+      try { await bot.sendMessage(chatId, `🧪 حارس Claude Edge: <b>${m === "off" ? "مُعطّل" : m === "proven-only" ? "الخلايا المثبتة فقط" : "حجب الخلايا الخاسرة (افتراضي)"}</b>`, { parse_mode: "HTML" }); } catch {}
+      return;
+    }
+    const tf = args.find(a => (EDGE_TFS as readonly string[]).includes(a));
+    if (!tf) {
+      await refreshEdge(true);
+      const gate = await edgeGateMode();
+      const lines = [
+        `🧪 <b>Claude Edge — مختبر الأفضلية</b>`,
+        `يعيد تشغيل محرك التحليل الاحترافي على التاريخ الحقيقي ويقيس كل زوج × فريم × تقييم، ثم يحجب الإشارات حيث خسر.`,
+        `الحارس: <b>${gate === "off" ? "مُعطّل" : gate === "proven-only" ? "المثبتة فقط" : "حجب الخاسرة"}</b>`,
+        ``,
+      ];
+      for (const t of EDGE_TFS) {
+        const r = edgeRun(t);
+        lines.push(r ? `• ${t}: ✅ ${r.cells.filter(c => c.status === "proven").length} | 🟡 ${r.cells.filter(c => c.status === "promising").length} | ⛔ ${r.cells.filter(c => c.status === "losing").length} — ${new Date(r.at).toISOString().slice(0, 10)}` : `• ${t}: لم يُشغَّل بعد`);
+      }
+      lines.push(``, `<code>/claude_edge 1h</code> تشغيل المختبر (5–20 دقيقة) | <code>/claude_edge 15m</code> | <code>/claude_edge 4h</code>`,
+        `<code>/claude_edge gate on|proven|off</code> وضع الحارس`);
+      try { await bot.sendMessage(chatId, lines.join("\n"), { parse_mode: "HTML" }); } catch {}
+      return;
+    }
+    if (backtestRunning) { try { await bot.sendMessage(chatId, "⏳ اختبار آخر قيد التشغيل — انتظر انتهاءه أو /backtest_stop."); } catch {} return; }
+    backtestRunning = true; techBacktestStop = false;
+    const started = Date.now();
+    try {
+      const head = `🧪 Claude Edge — ${tf}`;
+      const status = await bot.sendMessage(chatId, `${head}\n⏳ بدء…`);
+      const pairs = [...WEIGHTED_ASSETS].map(code => ({ code, symbol: PAIRS[code].tdSymbol, decimals: PAIRS[code].decimals }));
+      const run = await runClaudeEdge({
+        tf, pairs,
+        shouldStop: () => techBacktestStop || Date.now() - started > 40 * 60_000,
+        onProgress: async (m) => { try { await bot.editMessageText(`${head}\n${m}`, { chat_id: chatId, message_id: status.message_id }); } catch {} },
+      });
+      console.log(`[ClaudeEdge] ${tf}: ${run.cells.length} cells, proven ${run.cells.filter(c => c.status === "proven").length}`);
+      await deliverLong(bot, chatId, edgeReport(run), { editMessageId: status.message_id });
+    } catch (e: any) {
+      console.warn("[ClaudeEdge] error:", e?.message);
+      try { await bot.sendMessage(chatId, `❌ فشل المختبر: ${e?.message ?? e}`); } catch {}
     } finally { backtestRunning = false; techBacktestStop = false; }
   });
   bot.onText(/^\/calib_status\b/, async (msg) => {
