@@ -126,6 +126,8 @@ interface TradingData {
     blockers: string[];
     summary: string;
   } | null;
+  /** Desk-style professional report (server pro-analysis.ts). */
+  proReport?: ProReport | null;
   technicalVerdict?: {
     direction: "BUY" | "SELL" | "HOLD";
     lean?: "BUY" | "SELL" | "NEUTRAL";   // weighted technical side before the gates
@@ -984,7 +986,7 @@ function ModelCard({ provider, result, isLoading }: {
 // The answer most models agree on — a tie is NOT a consensus, at least 2
 // models must answer, and the AI only CONFIRMS the technical analysis: it is
 // held if it contradicts the technical side or a filter gate forbids trading.
-function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalVerdict"], dec?: TradingData["decision"]) {
+function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalVerdict"], dec?: TradingData["decision"], pro?: ProReport | null) {
   const available = results.filter(r => r.available && !r.error);
   const buys  = available.filter(r => r.signal === "BUY").length;
   const sells = available.filter(r => r.signal === "SELL").length;
@@ -996,6 +998,15 @@ function aiFinalDecision(results: AnalysisResult[], tv?: TradingData["technicalV
   const voters = available.filter(r => r.signal === decision);
   const avgConf = voters.length ? Math.round(voters.reduce((s, r) => s + r.confidence, 0) / voters.length) : 0;
   if (decision !== "HOLD" && available.length < 2) { note = "نموذج واحد فقط أجاب — التوافق يحتاج نموذجين على الأقل"; decision = "HOLD"; }
+  if (pro) {
+    // The professional report decides; the AI models confirm it or veto it.
+    const want = pro.plan.action === "WAIT" ? null : pro.plan.action;
+    if (!want) { if (decision !== "HOLD") note = "خطة التقرير الفني: انتظار — AI لا يفتح صفقة وحده"; return { available, buys, sells, holds, decision: "HOLD" as const, note, avgConf }; }
+    const agree = available.filter(r => r.signal === want).length;
+    if (available.length < 2) return { available, buys, sells, holds, decision: "HOLD" as const, note: "يلزم نموذجان على الأقل لتأكيد الخطة", avgConf };
+    if (agree * 2 < available.length) return { available, buys, sells, holds, decision: "HOLD" as const, note: `AI لم يؤكد خطة التقرير (${agree}/${available.length} يؤيد ${want === "BUY" ? "الشراء" : "البيع"})`, avgConf };
+    return { available, buys, sells, holds, decision: want, note: `AI يؤكد خطة التقرير (${agree}/${available.length})`, avgConf };
+  }
   if (dec?.source === "calibrated") {
     // A calibrated model decides; the AI can only confirm it or veto it.
     if (dec.direction === "HOLD") { if (decision !== "HOLD") note = "النموذج المُعايَر: لا دخول — AI لا يستطيع فتح صفقة وحده"; decision = "HOLD"; }
@@ -1018,9 +1029,160 @@ function fxLevels(dec: TradingData["decision"], price: number): { sl: number; tp
   return { sl: price - k * dec.levels.slAtr * a, tp: price + k * dec.levels.tpAtr * a };
 }
 
+interface ProLevel { price: number; kinds: string[]; strength: 1 | 2 | 3; distAtr: number }
+interface ProReport {
+  pair: string; tf: string; price: number; atr: number; decimals: number;
+  bias: { dir: "BUY" | "SELL" | "NEUTRAL"; score: number; label: string };
+  timeframes: { tf: string; role?: string; trend: 1 | -1 | 0; trendLabel: string; strength: string; ema: string; structure: string; rsi: number; adx: number; macd: string; note: string }[];
+  structure: { event: string; lastHigh: number | null; lastLow: number | null; phase: string };
+  momentum: { rsi: number; rsiZone: string; macd: string; divergence: string | null };
+  volatility: { atr: number; atrPct: number; regime: string; adr: number | null; todayRange: number | null; adrUsedPct: number | null };
+  resistances: ProLevel[]; supports: ProLevel[];
+  trendlines?: { kind: "support" | "resistance"; tf: string; now: number; touches: number; broken: boolean; brokeBarsAgo: number | null; distAtr: number; label: string }[];
+  plan: { action: "BUY" | "SELL" | "WAIT"; entryType: string; pending?: boolean; entryLabel: string; entryFrom: number | null; entryTo: number | null; sl: number | null;
+    tps: { price: number; rr: number; label: string }[]; invalidation: string; grade: "A" | "B" | "C" | "—"; confluence: number; pros: string[]; cons: string[]; blockers: string[] };
+  primary: { dir: "BUY" | "SELL"; title: string; trigger: string; targets: string; invalidation: string } | null;
+  alternative: { dir: "BUY" | "SELL"; title: string; trigger: string; targets: string; invalidation: string } | null;
+  risks: string[];
+  summary: string;
+}
+
+/** The decision's stop / first-two targets for the risk calculator (pro report first). */
+function proLevels(r?: ProReport | null): { sl: number; tp: number } | null {
+  if (!r || r.plan.action === "WAIT" || r.plan.sl === null || !r.plan.tps.length) return null;
+  return { sl: r.plan.sl, tp: (r.plan.tps[1] ?? r.plan.tps[0]).price };
+}
+
+function ProReportCard({ r }: { r: ProReport }) {
+  const f = (v: number | null | undefined) => (v === null || v === undefined || !isFinite(v) ? "—" : v.toFixed(r.decimals));
+  const dirColor = (d: string) => d === "BUY" ? "text-emerald-300" : d === "SELL" ? "text-red-300" : "text-amber-200";
+  const act = r.plan.action;
+  const gradeCls = r.plan.grade === "A" ? "bg-emerald-500 text-black" : r.plan.grade === "B" ? "bg-sky-500 text-black" : r.plan.grade === "C" ? "bg-amber-400 text-black" : "bg-white/15 text-white/70";
+  const trendIcon = (t: number) => (t === 1 ? "📈" : t === -1 ? "📉" : "↔️");
+  const stars = (n: number) => "★".repeat(n) + "☆".repeat(3 - n);
+  return (
+    <div className="rounded-2xl border border-indigo-400/30 bg-gradient-to-b from-indigo-500/10 to-transparent p-4 space-y-4">
+      {/* Header */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-lg">📑</span>
+        <span className="font-bold text-sm text-white/90">🏁 القرار النهائي والتقرير الفني — {r.pair} · {r.tf}</span>
+        <div className="flex-1" />
+        <span className={`text-xs font-bold px-2 py-1 rounded-lg bg-white/5 border border-white/10 ${dirColor(r.bias.dir)}`}>التحيّز: {r.bias.label}</span>
+        <span className={`text-sm font-black px-3 py-1 rounded-lg border ${act === "BUY" ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-300" : act === "SELL" ? "bg-red-500/15 border-red-400/50 text-red-300" : "bg-amber-500/10 border-amber-400/40 text-amber-200"}`}>
+          {act === "BUY" ? (r.plan.pending ? "🟢 شراء معلّق (Buy Stop)" : "🟢 شراء") : act === "SELL" ? (r.plan.pending ? "🔴 بيع معلّق (Sell Stop)" : "🔴 بيع") : "🟡 انتظار"}
+        </span>
+        {r.plan.grade !== "—" && <span className={`text-xs font-black px-2 py-1 rounded-lg ${gradeCls}`} title="تقييم الصفقة حسب تلاقي العوامل">تقييم {r.plan.grade}</span>}
+        {r.plan.grade !== "—" && <span className="text-[11px] text-white/60">تلاقي {r.plan.confluence}%</span>}
+      </div>
+
+      {/* Executive summary */}
+      <p className="text-sm leading-relaxed text-white/85 bg-black/20 rounded-xl p-3">{r.summary}</p>
+
+      {r.plan.blockers.length > 0 && (
+        <ul className="text-xs text-red-300 space-y-0.5">{r.plan.blockers.map((b, i) => <li key={i}>⛔ {b}</li>)}</ul>
+      )}
+
+      {/* Trade plan */}
+      <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 space-y-2">
+        <div className="text-[11px] uppercase tracking-wide text-white/50">خطة الصفقة</div>
+        <div className="text-sm text-white/90">🎯 {r.plan.entryLabel}</div>
+        {r.plan.sl !== null && r.plan.tps.length > 0 && (
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+            <div className="rounded-lg bg-white/5 border border-white/10 py-2">
+              <div className="text-[10px] text-white/50">الدخول</div>
+              <div className="text-sm font-bold tabular-nums text-white/90">{r.plan.entryFrom !== null && r.plan.entryTo !== null && Math.abs(r.plan.entryFrom - r.plan.entryTo) > 1e-12 ? `${f(Math.min(r.plan.entryFrom, r.plan.entryTo))}–${f(Math.max(r.plan.entryFrom, r.plan.entryTo))}` : f(r.plan.entryFrom)}</div>
+            </div>
+            <div className="rounded-lg bg-red-500/10 border border-red-500/30 py-2">
+              <div className="text-[10px] text-white/50">وقف الخسارة</div>
+              <div className="text-sm font-bold tabular-nums text-red-300">{f(r.plan.sl)}</div>
+            </div>
+            {r.plan.tps.map((t, i) => (
+              <div key={i} className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 py-2" title={t.label}>
+                <div className="text-[10px] text-white/50">TP{i + 1} · {t.rr.toFixed(1)}R</div>
+                <div className="text-sm font-bold tabular-nums text-emerald-300">{f(t.price)}</div>
+              </div>
+            ))}
+          </div>
+        )}
+        {r.plan.invalidation !== "—" && <div className="text-xs text-white/60">🚫 {r.plan.invalidation}</div>}
+        {(r.plan.pros.length > 0 || r.plan.cons.length > 0) && (
+          <div className="grid sm:grid-cols-2 gap-2 text-xs">
+            <ul className="space-y-0.5 text-emerald-200/90">{r.plan.pros.map((x, i) => <li key={i}>✅ {x}</li>)}</ul>
+            <ul className="space-y-0.5 text-amber-200/90">{r.plan.cons.map((x, i) => <li key={i}>⚠️ {x}</li>)}</ul>
+          </div>
+        )}
+      </div>
+
+      {/* Scenarios */}
+      {(r.primary || r.alternative) && (
+        <div className="grid sm:grid-cols-2 gap-2">
+          {[r.primary, r.alternative].filter(Boolean).map((sc, i) => (
+            <div key={i} className={`rounded-xl border p-3 text-xs space-y-1 ${sc!.dir === "BUY" ? "border-emerald-500/30 bg-emerald-500/5" : "border-red-500/30 bg-red-500/5"}`}>
+              <div className={`font-bold text-sm ${dirColor(sc!.dir)}`}>{i === 0 ? "①" : "②"} {sc!.title}</div>
+              <div className="text-white/80">⚡ الشرط: {sc!.trigger}</div>
+              <div className="text-white/80">🎯 الأهداف: {sc!.targets}</div>
+              <div className="text-white/60">🚫 الإلغاء: {sc!.invalidation}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Multi-timeframe */}
+      <div className="rounded-xl border border-white/10 overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-white/5 text-white/50">
+            <tr><th className="p-2 text-right">الإطار</th><th className="p-2 text-right">الاتجاه</th><th className="p-2 text-right">البنية</th><th className="p-2 text-right">المتوسطات</th><th className="p-2">RSI</th><th className="p-2">ADX</th><th className="p-2">MACD</th></tr>
+          </thead>
+          <tbody>
+            {r.timeframes.map(t => (
+              <tr key={t.tf} className="border-t border-white/5">
+                <td className="p-2 font-bold text-white/90">{t.role ? <span className="text-[10px] text-white/50 me-1">{t.role}</span> : null}{t.tf}</td>
+                <td className={`p-2 font-semibold ${t.trend === 1 ? "text-emerald-300" : t.trend === -1 ? "text-red-300" : "text-white/60"}`}>{trendIcon(t.trend)} {t.trendLabel} · {t.strength}</td>
+                <td className="p-2 text-white/70">{t.structure}</td>
+                <td className="p-2 text-white/60">{t.ema}</td>
+                <td className="p-2 text-center tabular-nums">{t.rsi.toFixed(0)}</td>
+                <td className="p-2 text-center tabular-nums">{t.adx.toFixed(0)}</td>
+                <td className={`p-2 text-center ${t.macd === "صاعد" ? "text-emerald-300" : t.macd === "هابط" ? "text-red-300" : "text-white/60"}`}>{t.macd}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Levels ladder + context */}
+      <div className="grid sm:grid-cols-2 gap-3">
+        <div className="rounded-xl border border-white/10 p-3 text-xs space-y-1">
+          <div className="text-[11px] uppercase tracking-wide text-white/50 mb-1">المستويات الرئيسية</div>
+          {r.resistances.slice().reverse().map((l, i) => (
+            <div key={`r${i}`} className="flex items-center gap-2"><span className="text-red-300 tabular-nums font-semibold w-20">{f(l.price)}</span><span className="text-amber-300/80">{stars(l.strength)}</span><span className="text-white/60 truncate">مقاومة — {l.kinds.join("، ")}</span><span className="ms-auto text-white/40 tabular-nums">{l.distAtr.toFixed(1)} ATR</span></div>
+          ))}
+          <div className="flex items-center gap-2 border-y border-white/15 py-1 my-1"><span className="text-white tabular-nums font-black w-20">{f(r.price)}</span><span className="text-white/70">◀ السعر الحالي</span></div>
+          {r.supports.map((l, i) => (
+            <div key={`s${i}`} className="flex items-center gap-2"><span className="text-emerald-300 tabular-nums font-semibold w-20">{f(l.price)}</span><span className="text-amber-300/80">{stars(l.strength)}</span><span className="text-white/60 truncate">دعم — {l.kinds.join("، ")}</span><span className="ms-auto text-white/40 tabular-nums">{l.distAtr.toFixed(1)} ATR</span></div>
+          ))}
+        </div>
+        <div className="rounded-xl border border-white/10 p-3 text-xs space-y-1.5">
+          <div className="text-[11px] uppercase tracking-wide text-white/50 mb-1">البنية والزخم والتقلب</div>
+          <div>🏗️ <b className="text-white/85">المرحلة:</b> <span className="text-white/70">{r.structure.phase}</span></div>
+          <div>🔀 <b className="text-white/85">البنية:</b> <span className="text-white/70">{r.structure.event}</span></div>
+          <div>📶 <b className="text-white/85">الزخم:</b> <span className="text-white/70">RSI {r.momentum.rsi.toFixed(0)} ({r.momentum.rsiZone})، MACD {r.momentum.macd}</span></div>
+          {r.momentum.divergence && <div className="text-amber-200">⚠️ {r.momentum.divergence}</div>}
+          {(r.trendlines ?? []).map((tl, i) => (
+            <div key={`tl${i}`}>📐 <b className="text-white/85">{tl.label}:</b> <span className="text-white/70 tabular-nums">{f(tl.now)} ({tl.touches} لمسات{tl.broken ? `، كُسر قبل ${tl.brokeBarsAgo} شمعة` : ""})</span></div>
+          ))}
+          <div>🌊 <b className="text-white/85">التقلب:</b> <span className="text-white/70">{r.volatility.regime} — ATR {f(r.volatility.atr)}{r.volatility.adrUsedPct !== null ? ` — قطع ${r.volatility.adrUsedPct}% من مداه اليومي` : ""}</span></div>
+          {r.risks.map((x, i) => <div key={i} className="text-amber-200">⚠️ {x}</div>)}
+        </div>
+      </div>
+
+      <div className="text-[10px] text-white/40">التقييم A/B/C يعكس تلاقي العوامل الفنية على الأطر الزمنية، وليس احتمال ربح مضموناً. التزم بوقف الخسارة وبمخاطرة 1–2% من الرصيد.</div>
+    </div>
+  );
+}
+
 // ─── Consensus Banner ─────────────────────────────────────────────────
-function ConsensusBanner({ results, news, verdict, decision }: { results: AnalysisResult[]; news: EconomicNewsItem[]; verdict?: TradingData["technicalVerdict"]; decision?: TradingData["decision"] }) {
-  const { available, buys, sells, holds, decision: dominant, note, avgConf } = aiFinalDecision(results, verdict, decision);
+function ConsensusBanner({ results, news, verdict, decision, pro }: { results: AnalysisResult[]; news: EconomicNewsItem[]; verdict?: TradingData["technicalVerdict"]; decision?: TradingData["decision"]; pro?: ProReport | null }) {
+  const { available, buys, sells, holds, decision: dominant, note, avgConf } = aiFinalDecision(results, verdict, decision, pro);
   const down = results.filter(r => !r.available || r.error);
   if (available.length === 0) {
     // Every model failed: say so plainly instead of showing nothing.
@@ -1560,7 +1722,7 @@ export default function TradingAnalysis() {
 
   const handleSendToTelegram = () => {
     if (!tradingData) return;
-    const { decision: dominant, avgConf } = aiFinalDecision(tradingData.results, tradingData.technicalVerdict, tradingData.decision);
+    const { decision: dominant, avgConf } = aiFinalDecision(tradingData.results, tradingData.technicalVerdict, tradingData.decision, tradingData.proReport);
 
     telegramMut.mutate({
       pair: tradingData.pair,
@@ -1795,8 +1957,13 @@ export default function TradingAnalysis() {
               animate={{ opacity: 1, y: 0 }}
               className="space-y-4"
             >
+              {/* Desk-style professional report — the main technical analysis */}
+              {tradingData && !analyzeMutation.isPending && tradingData.proReport && <ProReportCard r={tradingData.proReport} />}
+
               {/* Deterministic Technical Verdict — objective aggregate of all layers */}
               {tradingData && !analyzeMutation.isPending && tradingData.technicalVerdict && (
+                <details className="rounded-2xl border border-border bg-card/40 p-2" open={!tradingData.proReport}>
+                <summary className="cursor-pointer select-none text-sm font-semibold px-2 py-1">تفاصيل: قرار القواعد الفنية والأدلة الخمس</summary>
                 <div
                   className={`rounded-xl border-2 px-4 py-4 ${
                     (tradingData.decision?.direction ?? tradingData.technicalVerdict.direction) === "BUY"
@@ -1881,10 +2048,11 @@ export default function TradingAnalysis() {
                     </ul>
                   </details>
                 </div>
+                </details>
               )}
 
               {tradingData && !analyzeMutation.isPending && (
-                <ConsensusBanner results={tradingData.results} news={analysisNews} verdict={tradingData.technicalVerdict} decision={tradingData.decision} />
+                <ConsensusBanner results={tradingData.results} news={analysisNews} verdict={tradingData.technicalVerdict} decision={tradingData.decision} pro={tradingData.proReport} />
               )}
 
               {tradingData && !analyzeMutation.isPending && (
@@ -1892,14 +2060,14 @@ export default function TradingAnalysis() {
                   pair={selectedPair}
                   currentPrice={tradingData.currentPrice}
                   timeframe={selectedTf}
-                  direction={(tradingData.decision?.direction ?? tradingData.technicalVerdict?.direction)}
+                  direction={(tradingData.proReport ? (tradingData.proReport.plan.action === "WAIT" ? "HOLD" : tradingData.proReport.plan.action) : (tradingData.decision?.direction ?? tradingData.technicalVerdict?.direction))}
                   confidence={tradingData.decision?.value ?? tradingData.technicalVerdict?.confidence}
-                  suggested={fxLevels(tradingData.decision, tradingData.currentPrice)}
+                  suggested={proLevels(tradingData.proReport) ?? fxLevels(tradingData.decision, tradingData.currentPrice)}
                   logging={journalLogMut.isPending}
                   onLog={(p) => journalLogMut.mutate({
                     pair: selectedPair,
                     timeframe: selectedTf,
-                    direction: ((tradingData.decision?.direction ?? tradingData.technicalVerdict?.direction) as "BUY" | "SELL"),
+                    direction: ((tradingData.proReport && tradingData.proReport.plan.action !== "WAIT" ? tradingData.proReport.plan.action : (tradingData.decision?.direction ?? tradingData.technicalVerdict?.direction)) as "BUY" | "SELL"),
                     entry: p.entry,
                     stopLoss: p.stopLoss,
                     takeProfit: p.takeProfit,
