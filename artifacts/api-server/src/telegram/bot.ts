@@ -932,7 +932,7 @@ function buildQuickMsg(pair: string, tf: string, d: Awaited<ReturnType<typeof fe
     ...d.filters.map(f=>`${f.passed?"✅":"⚠️"} ${f.emoji} <b>${f.name}</b>: <i>${escHtml(f.desc)}</i>`),
     ``,
     `┌──────────────────────────┐`,
-    `│  التوافق: ${cons.padEnd(12)}│`,
+    `│  توافق الاستراتيجيات: ${cons.padEnd(8)}│`,
     `└──────────────────────────┘`,
     ...buildRecommendation(pair, d, [], news),
     ...(journalLine ? [journalLine] : []),
