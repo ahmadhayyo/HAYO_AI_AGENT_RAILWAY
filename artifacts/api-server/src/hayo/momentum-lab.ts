@@ -178,3 +178,36 @@ export function momentumReport(run: MomRun): string {
   L.push(``, `<i>"مثبتة" = موجبة في التعلّم والاختبار، والحد الأدنى للثقة 95% في الاختبار فوق الصفر بعد تصحيح عدد الأزواج. الزخم يربح بنسبة فوز أقل من 50% أحياناً، لكن عبر أرباح كبيرة قليلة — تراجعاته طويلة ومؤلمة. الأداء الماضي لا يضمن المستقبل.</i>`);
   return L.join("\n");
 }
+
+// ─── live daily momentum signal (metals only) ─────────────────────────
+/** The assets where the lab showed the momentum edge. Metals only — FX lost. */
+export const MOMENTUM_ASSETS = ["XAUUSD", "XAGUSD"] as const;
+
+export interface MomSignal {
+  dir: 1 | -1 | 0; freshEntry: boolean;
+  entry: number; sma: number; atr: number; stopDist: number; stop: number;
+  dayT: number;                         // open time of the latest CLOSED daily bar
+}
+/**
+ * Evaluate the SAME pre-registered rule live on daily bars (newest last). A fresh
+ * entry = the rule turned from flat/opposite into a side on the latest closed bar
+ * (so the signal fires once, the day the trend flips). Entry is the current close;
+ * stop is STOP_ATR × ATR away. Returns dir 0 when flat.
+ */
+export function momentumSignal(b: EvBar[]): MomSignal | null {
+  if (b.length < L + 2) return null;
+  const c = b.map(x => x.close), atr = atrSeries(b);
+  const i = b.length - 1, m = sma(c, i, L);
+  if (!isFinite(m) || !(atr[i] > 0)) return null;
+  const sideAt = (k: number): 1 | -1 | 0 => {
+    const mm = sma(c, k, L); if (!isFinite(mm)) return 0;
+    const ret = c[k] - c[k - L];
+    return c[k] > mm && ret > 0 ? 1 : c[k] < mm && ret < 0 ? -1 : 0;
+  };
+  const dir = sideAt(i), prev = sideAt(i - 1);
+  const dist = STOP_ATR * atr[i];
+  return {
+    dir, freshEntry: dir !== 0 && dir !== prev, entry: c[i], sma: m, atr: atr[i],
+    stopDist: dist, stop: c[i] - dir * dist, dayT: b[i].t,
+  };
+}
