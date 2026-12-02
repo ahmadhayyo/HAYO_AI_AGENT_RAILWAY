@@ -15,6 +15,7 @@ import {
 } from "./market-analysis";
 import { technicalVerdict as unifiedVerdict } from "./tech-verdict";
 import { decide, type TechDecision } from "./tech-decision";
+import { buildProReport, proReportText, type ProReport } from "./pro-analysis";
 import { refreshCalibrations } from "./tech-calib";
 
 // Spread cost (as % of a 1.5×ATR stop) above which a trade is not worth taking:
@@ -4237,13 +4238,19 @@ ${scanSummary}
         // adds top-down context on top of it; all timeframes remain available).
         const htfMap: Record<string, string> = { "1min": "15min", "5min": "1h", "15min": "4h", "30min": "4h", "1h": "1day", "4h": "1day", "1day": "1week" };
         const htfInterval = htfMap[input.timeframe] || "4h";
+        // A second, higher frame for the top-down professional report.
+        const htf2Map: Record<string, string | null> = { "1min": "1h", "5min": "4h", "15min": "1day", "30min": "1day", "1h": "1week", "4h": "1week", "1day": null };
+        const htf2Interval = htf2Map[input.timeframe] ?? null;
 
         // Fetch OHLCV + Economic News + Higher-TF in parallel
-        const [tdRes, newsRes, htfRes] = await Promise.allSettled([
+        const [tdRes, newsRes, htfRes, htf2Res] = await Promise.allSettled([
           fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${input.timeframe}&outputsize=${input.timeframe === "1min" || input.timeframe === "5min" ? 900 : 450}&apikey=__API_KEY__`),
           fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.json",
             { signal: AbortSignal.timeout(8000) }).then(r => r.json()).catch(() => []),
-          fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htfInterval}&outputsize=60&apikey=__API_KEY__`).catch(() => null),
+          fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htfInterval}&outputsize=300&apikey=__API_KEY__`).catch(() => null),
+          htf2Interval
+            ? fetchTwelveData(`https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${htf2Interval}&outputsize=300&apikey=__API_KEY__`).catch(() => null)
+            : Promise.resolve(null),
         ]);
 
         if (tdRes.status === "rejected") {
@@ -4488,6 +4495,31 @@ ${scanSummary}
           });
         } catch (e: any) { console.warn("[analyzeMarket] decision:", e?.message); }
 
+        // ── Professional report (pro-analysis.ts): top-down MTF read, structure,
+        // clustered levels, scenarios and a complete trade plan graded by confluence.
+        let proReport: ProReport | null = null;
+        try {
+          const toEv = (vals: any[] | undefined) => (Array.isArray(vals) ? [...vals].reverse() : [])
+            .map((c: any) => ({ t: toUtcMs(String(c.datetime)), open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
+            .filter(b => isFinite(b.t) && isFinite(b.close) && isFinite(b.high) && isFinite(b.low));
+          const h1 = htfRes.status === "fulfilled" ? toEv((htfRes.value as any)?.values) : [];
+          const h2 = htf2Res.status === "fulfilled" ? toEv((htf2Res.value as any)?.values) : [];
+          const label = (iv: string) => ({ "1min": "1m", "5min": "5m", "15min": "15m", "30min": "30m", "1h": "1h", "4h": "4h", "1day": "1D", "1week": "1W" } as Record<string, string>)[iv] ?? iv;
+          proReport = buildProReport({
+            pair: input.pair, tf: label(input.timeframe), decimals,
+            bars: candles.map(c => ({ t: toUtcMs(String(c.datetime)), open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
+              .filter(b => isFinite(b.t) && isFinite(b.close)),
+            htf: [
+              ...(h1.length >= 60 ? [{ tf: label(htfInterval), bars: h1 }] : []),
+              ...(htf2Interval && h2.length >= 60 ? [{ tf: label(htf2Interval), bars: h2 }] : []),
+            ],
+            price: currentPrice,
+            news: { danger: newsRisk.dangerZone, caution: newsRisk.cautionZone, label: newsRisk.label },
+            poorData: dataQuality && !dataQuality.usable ? dataQuality.note : null,
+            market24x7: input.pair === "BTCUSD" || input.pair === "ETHUSD",
+          });
+        } catch (e: any) { console.warn("[analyzeMarket] proReport:", e?.message); }
+
         const marketContext = `═══════════════════════════════
 تحليل زوج ${input.pair} — الإطار الزمني: ${input.timeframe}
 السعر الحالي: ${fmt(currentPrice)} (المصدر: ${priceSource})
@@ -4532,29 +4564,28 @@ ${decision.families.map(f => `  - ${f.name}: ${f.text}`).join("\n")}
 ✅ القرار الفني النهائي للمنصة (فوركس): ${decision.direction === "BUY" ? "🟢 شراء" : decision.direction === "SELL" ? "🔴 بيع" : "🟡 انتظار"} — ${decision.valueLabel}
   📐 ${decision.levelsLabel}${decision.levels.atr ? ` — ATR ${fmt(decision.levels.atr)}` : ""}${decision.blockers.length ? `\n  ⛔ ${decision.blockers.join(" | ")}` : ""}` : ""}
 
+${proReport ? `\n${proReportText(proReport)}\n` : ""}
 ملاحظة: الاتجاه الرئيسي ${trendFilter?.allowsBuy ? "📈 صاعد" : "📉 هابط"} — ${trendFilter?.allowsBuy ? "يفضّل الشراء" : "يفضّل البيع"}.`.trim();
 
         const systemPrompt = `أنت محلل أسواق مالية خبير ومتخصص في الفوركس والذهب والعملات الرقمية. ستحصل على تحليل شامل يتضمن مؤشرات تقنية متقدمة + إشارات من 15 استراتيجية تداول (منها بنية السوق وفيبوناتشي والدايفرجنس ونماذج الشموع) + نتائج فلاتر تأكيد + انحياز الإطار الأعلى (MTF) + فلتر أخبار حي + حُكم فني آلي.
 
-دورك: "محامي الشيطان" — المنصة اتخذت "القرار الفني النهائي" من الأدلة. مهمتك أن تتحدّاه: ابحث عن أي سبب يجعل هذه الصفقة تفشل (مستوى قريب معاكس، إنهاك، خبر، تناقض بين الأطر، شمعة رفض، بيانات مشكوك بها).
-- إذا لم تجد سبباً جوهرياً للرفض: أعد نفس اتجاه القرار الفني (BUY أو SELL).
-- إذا وجدت سبباً جوهرياً: أعد HOLD (رفض) واذكر السبب بوضوح.
-- إذا كان القرار الفني "انتظار": أعد HOLD واشرح ما الذي ينقص — لا تخترع صفقة.
-- confidence = مدى اقتناعك برأيك (ليست نسبة فوز).
-راجع القرار في ضوء القواعد التالية:
-1. توافق الاستراتيجيات (هل الأغلبية تشير لنفس الاتجاه؟)
-2. الفلاتر (هل التوقيت والتقلب والاتجاه الرئيسي مناسبان؟)
-3. قوة الإشارة الإجمالية
-4. 🏛️ قاعدة الدعم والمقاومة الحتمية: إذا كان السعر عند مستوى دعم متكرر → لا تُعطِ SELL. إذا كان عند مقاومة متكررة → لا تُعطِ BUY.
-5. 📰 الأخبار الاقتصادية: إذا كانت هناك أخبار عالية التأثير قريبة (خلال ساعتين) → ارفع مستوى المخاطرة وقلّل الثقة.
-6. حدد مستويات فيبوناتشي (38.2%, 50%, 61.8%) بدقة وحدد مناطق الدعم والمقاومة الديناميكية.
-7. قيّم نسبة المخاطرة للعائد (Risk:Reward Ratio) — يفضل 1:2 أو أفضل.
+دورك: كبير محللين في مكتب تداول مؤسسي. أمامك "التقرير الفني الاحترافي للمنصة" (تحليل الأطر الزمنية من الأعلى للأدنى، بنية السوق، المستويات المجمّعة، السيناريوهات، وخطة صفقة بتقييم A/B/C).
+راجع التقرير بعين ناقدة ثم أعطِ رأيك المستقل:
+1. هل التحيّز العام صحيح؟ هل الأطر الأعلى تدعمه؟ هل هناك تناقض بين الأطر؟
+2. هل منطقة الدخول منطقية (عند مستوى حقيقي أو بعد اختراق مؤكد) أم أن السعر في منتصف الحركة؟
+3. هل الوقف خلف بنية حقيقية؟ هل الأهداف على مستويات حقيقية وبعائد:مخاطرة مقبول (1:1.5 على الأقل حتى الهدف الثاني)؟
+4. 🏛️ لا شراء تحت مقاومة قوية مباشرة ولا بيع فوق دعم قوي مباشرة إلا عند اختراق مؤكد.
+5. 📰 الأخبار: داخل ±15 دقيقة من خبر عالي التأثير → HOLD. خلال ساعة → قلّل الثقة.
+6. إذا كانت خطة المنصة "انتظار" فلا تخترع صفقة إلا إذا رأيت سبباً قوياً واضحاً واذكره صراحة.
+- إذا وافقت: أعد نفس الاتجاه مع مستويات الدخول/الوقف/الهدف (يمكنك تحسينها بالاعتماد على المستويات المذكورة).
+- إذا رأيت خللاً جوهرياً: أعد HOLD واشرح السبب بدقة.
+- confidence = مدى اقتناعك بالخطة (ليست نسبة فوز).
 
 يجب أن ترد فقط بتنسيق JSON صحيح:
 {
   "signal": "BUY" أو "SELL" أو "HOLD",
   "confidence": رقم من 0 إلى 100,
-  "reasoning": "تحليل مفصل 4-6 جمل يذكر الاستراتيجيات والفلاتر والأخبار الاقتصادية ومستويات الدعم/المقاومة ونسبة المخاطرة",
+  "reasoning": "تحليل مهني 5-7 جمل: الصورة على الأطر الأعلى، بنية السوق الحالية، المستويات الحاسمة بالأرقام، السيناريو المرجّح والبديل، ما الذي يلغي الفكرة، والأخبار",
   "entryZone": "مستوى الدخول المقترح",
   "stopLoss": "وقف الخسارة",
   "takeProfit": "جني الأرباح",
@@ -4635,6 +4666,7 @@ ${decision.families.map(f => `  - ${f.name}: ${f.text}`).join("\n")}
           htf,
           technicalVerdict,
           decision,
+          proReport,
           results: settled.map((r, i) => {
             if (r.status === "fulfilled") return r.value;
             return {

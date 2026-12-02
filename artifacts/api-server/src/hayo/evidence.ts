@@ -28,7 +28,7 @@ export type EvidenceName = typeof EVIDENCE_NAMES[number];
 
 const clip = (x: number, a: number) => (x > a ? a : x < -a ? -a : x);
 
-function emaSeries(x: number[], n: number): number[] {
+export function emaSeries(x: number[], n: number): number[] {
   const k = 2 / (n + 1), out = new Array(x.length).fill(NaN);
   let e = NaN;
   for (let i = 0; i < x.length; i++) { e = isNaN(e) ? x[i] : x[i] * k + e * (1 - k); out[i] = e; }
@@ -45,7 +45,7 @@ export function atrSeries(b: EvBar[], n = 14): number[] {
   }
   return out;
 }
-function rsiSeries(c: number[], n: number): number[] {
+export function rsiSeries(c: number[], n: number): number[] {
   const out = new Array(c.length).fill(NaN);
   let g = 0, l = 0;
   for (let i = 1; i < c.length; i++) {
@@ -56,7 +56,7 @@ function rsiSeries(c: number[], n: number): number[] {
   }
   return out;
 }
-function adxSeries(b: EvBar[], n = 14): { adx: number[]; dir: number[] } {
+export function adxSeries(b: EvBar[], n = 14): { adx: number[]; dir: number[] } {
   const adx = new Array(b.length).fill(NaN), dir = new Array(b.length).fill(0);
   let tr = 0, pdm = 0, mdm = 0, dxAvg = NaN, cnt = 0;
   for (let i = 1; i < b.length; i++) {
