@@ -24,7 +24,7 @@ import { refreshCalibrations, runCalibration, calibReport, storedCalibration, ac
 import { fmtR, FX_PROFILES, fxSpread } from "../hayo/fx-sim";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "../hayo/pro-analysis";
 import { runClaudeEdge, edgeReport, refreshEdge, edgeRun, edgeCell, edgeLine, edgeAllows, edgeGateMode, setEdgeGateMode, EDGE_TFS } from "../hayo/claude-edge";
-import { runMomentumLab, momentumReport } from "../hayo/momentum-lab";
+import { runMomentumLab, momentumReport, momentumSignal, MOMENTUM_ASSETS } from "../hayo/momentum-lab";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
 import { loadBotSetting, saveBotSetting } from "../hayo/db";
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "../hayo/meta-model";
@@ -3216,6 +3216,54 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
   });
   // restore the saved grade override on startup
   loadBotSetting<string>("minGradeFast").then(v => { if (v === "A" || v === "B") setFastGradeOverride(v as MinGrade); }).catch(() => {});
+  // ── Daily momentum signals for METALS (the one edge the lab found) ──────
+  // Gold/silver only; fires once when the daily trend flips (every few weeks),
+  // never intraday. The lab is the track record — this is a notification.
+  const momSignaledDay = new Map<string, number>();
+  const checkMomentumSignals = async () => {
+    for (const asset of MOMENTUM_ASSETS) {
+      try {
+        const d = await fetchMarket(asset, TIMEFRAMES["1d"]);
+        const cs: any[] = Array.isArray((d as any).candlesLong) ? (d as any).candlesLong : Array.isArray((d as any).candles) ? (d as any).candles : [];
+        const bars = cs.map((c: any) => ({ t: c.time * 1000, open: c.open, high: c.high, low: c.low, close: c.close })).filter((b: any) => isFinite(b.t) && isFinite(b.close));
+        const sig = momentumSignal(bars);
+        if (!sig || !sig.freshEntry) continue;
+        if (momSignaledDay.get(asset) === sig.dayT) continue;      // one signal per daily flip
+        momSignaledDay.set(asset, sig.dayT);
+        const isBuy = sig.dir === 1;
+        await sendHtmlSafe(bot, ownerChatId, [
+          `📈 <b>إشارة زخم يومي — ${PAIRS[asset].label}</b>`,
+          isBuy ? `🟢 <b>شراء</b> (انقلب الاتجاه اليومي للصعود)` : `🔴 <b>بيع</b> (انقلب الاتجاه اليومي للهبوط)`,
+          `💵 الدخول ~ <code>${d.fmt(sig.entry)}</code> | 🛑 وقف متحرك 3 ATR عند <code>${d.fmt(sig.stop)}</code>`,
+          `🚪 الخروج: إغلاق يومي يكسر متوسط 100 يوم، أو الوقف المتحرك`,
+          `🧪 <i>مُقاس: الزخم على المعادن +0.54R لكل صفقة على 3 سنوات (واعد، غير مُثبت قاطعاً بعد) — خاطر بـ 0.25–0.5% فقط</i>`,
+          `⏳ <i>صفقة متعددة الأسابيع، ليست سكالب — لا تغلقها عند أول تراجع صغير.</i>`,
+          `<i>⚠️ للأغراض التعليمية فقط.</i>`,
+        ].join("\n"));
+        console.log(`[Momentum] signal ${asset} ${sig.dir === 1 ? "BUY" : "SELL"} @ ${sig.entry}`);
+      } catch (e: any) { console.warn(`[Momentum] ${asset}:`, e?.message); }
+    }
+  };
+  bot.onText(/^\/metals\b/, async (msg) => {
+    if (!isOwner(msg.chat.id)) return;
+    const lines = ["📈 <b>حالة الزخم اليومي — المعادن</b>"];
+    for (const asset of MOMENTUM_ASSETS) {
+      try {
+        const d = await fetchMarket(asset, TIMEFRAMES["1d"]);
+        const cs: any[] = Array.isArray((d as any).candlesLong) ? (d as any).candlesLong : (d as any).candles ?? [];
+        const bars = cs.map((c: any) => ({ t: c.time * 1000, open: c.open, high: c.high, low: c.low, close: c.close })).filter((b: any) => isFinite(b.t) && isFinite(b.close));
+        const sig = momentumSignal(bars);
+        if (!sig) { lines.push(`• ${PAIRS[asset].label}: بيانات غير كافية`); continue; }
+        lines.push(`• <b>${PAIRS[asset].label}</b>: ${sig.dir === 1 ? "🟢 اتجاه صاعد (شراء)" : sig.dir === -1 ? "🔴 اتجاه هابط (بيع)" : "⚪ لا اتجاه — خارج السوق"}${sig.dir ? ` | وقف 3 ATR عند <code>${d.fmt(sig.stop)}</code>` : ""}`);
+      } catch { lines.push(`• ${PAIRS[asset].label}: تعذّر جلب البيانات`); }
+    }
+    lines.push(`<i>الزخم يفتح صفقة قليلة متعددة الأسابيع. مُقاس +0.54R/صفقة على المعادن (واعد).</i>`);
+    try { await bot.sendMessage(msg.chat.id, lines.join("\n"), { parse_mode: "HTML" }); } catch {}
+  });
+  if (botRole === "trading") {
+    setTimeout(() => { checkMomentumSignals().catch(() => {}); }, 90_000);        // once shortly after start
+    setInterval(() => { checkMomentumSignals().catch(() => {}); }, 6 * 3600_000);  // and every 6h (a daily bar closes once/day)
+  }
   if (botRole === "trading") setEaNotifier(text => { sendHtmlSafe(bot, ownerChatId, text).catch(() => {}); });
   if (botRole === "trading") setDerivNotifier(text => { sendHtmlSafe(bot, ownerChatId, text).catch(() => {}); });
 
