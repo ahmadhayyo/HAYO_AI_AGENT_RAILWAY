@@ -24,6 +24,7 @@ import { refreshCalibrations, runCalibration, calibReport, storedCalibration, ac
 import { fmtR, FX_PROFILES, fxSpread } from "../hayo/fx-sim";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "../hayo/pro-analysis";
 import { runClaudeEdge, edgeReport, refreshEdge, edgeRun, edgeCell, edgeLine, edgeAllows, edgeGateMode, setEdgeGateMode, EDGE_TFS } from "../hayo/claude-edge";
+import { runMomentumLab, momentumReport } from "../hayo/momentum-lab";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
 import { loadBotSetting, saveBotSetting } from "../hayo/db";
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "../hayo/meta-model";
@@ -3333,6 +3334,30 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
       try { await bot.sendMessage(chatId, `❌ فشلت المعايرة: ${e?.message ?? e}`); } catch {}
     } finally { backtestRunning = false; techBacktestStop = false; }
   });
+  // /momentum — the daily time-series momentum lab (momentum-lab.ts): one
+  // pre-registered rule, the most-documented market edge; metals + FX.
+  bot.onText(/^\/momentum\b/, async (msg) => {
+    const chatId = msg.chat.id;
+    if (!isOwner(chatId)) return;
+    if (backtestRunning) { try { await bot.sendMessage(chatId, "⏳ اختبار آخر قيد التشغيل — انتظر انتهاءه أو /backtest_stop."); } catch {} return; }
+    backtestRunning = true; techBacktestStop = false;
+    const started = Date.now();
+    try {
+      const status = await bot.sendMessage(chatId, "📈 مختبر الزخم اليومي\n⏳ بدء…");
+      const pairs = [...WEIGHTED_ASSETS].map(code => ({ code, symbol: PAIRS[code].tdSymbol }));
+      const run = await runMomentumLab({
+        pairs,
+        shouldStop: () => techBacktestStop || Date.now() - started > 20 * 60_000,
+        onProgress: async (m) => { try { await bot.editMessageText(`📈 مختبر الزخم اليومي\n${m}`, { chat_id: chatId, message_id: status.message_id }); } catch {} },
+      });
+      console.log(`[Momentum] pooled meanR=${run.pooled.mean.toFixed(3)} proven=${run.pairs.filter(p => p.status === "proven").length}`);
+      await deliverLong(bot, chatId, momentumReport(run), { editMessageId: status.message_id });
+    } catch (e: any) {
+      console.warn("[Momentum] error:", e?.message);
+      try { await bot.sendMessage(chatId, `❌ فشل المختبر: ${e?.message ?? e}`); } catch {}
+    } finally { backtestRunning = false; techBacktestStop = false; }
+  });
+
   // /claude_edge [TF | gate off|on|proven] — the edge lab (claude-edge.ts)
   bot.onText(/^\/claude_edge\b(.*)$/, async (msg, match) => {
     const chatId = msg.chat.id;
