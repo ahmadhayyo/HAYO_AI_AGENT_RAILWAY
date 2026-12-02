@@ -367,7 +367,8 @@ export function buildProReport(inp: {
     // targets on real levels ahead, at least 1R / 1.8R / 2.8R
     const ahead = against.filter(l => d * (l.price - entry) > 0.3 * atr).map(l => l.price);
     const pick = (minR: number, after: number) => {
-      const lv = ahead.find(p => d * (p - entry) >= minR * dist && d * (p - after) > 0.3 * atr);
+      // a real level between minR and minR+1.5 R; a far level is not a realistic target
+      const lv = ahead.find(p => d * (p - entry) >= minR * dist && d * (p - entry) <= (minR + 1.5) * dist && d * (p - after) > 0.3 * atr);
       return lv ?? entry + d * Math.max(minR, d * (after - entry) / dist + 0.8) * dist;
     };
     const tp1 = pick(1, entry), tp2 = pick(1.8, tp1), tp3 = pick(2.8, tp2);
