@@ -419,6 +419,17 @@ export function buildProReport(inp: {
     let grade: TradePlan["grade"] = pros.length >= 6 && cons.length <= 1 && tps[1].rr >= 2 ? "A" : pros.length >= 4 && net >= 2 ? "B" : net >= 1 ? "C" : "—";
     // against EVERY higher timeframe → at most a C (counter-trend trade)
     if (highers.length && highers.every(h => h.trend === -d) && (grade === "A" || grade === "B")) { grade = "C"; cons.push("صفقة عكس اتجاه الإطار الأعلى — حجم أصغر وأهداف أقرب"); }
+    // Top-down discipline: counting small factors must not make a strong setup.
+    //  • A needs the higher frame WITH the trade and the current frame with it (trend or a structure break);
+    //  • a sideways higher frame caps the grade at B;
+    //  • higher AND current frame both sideways → at most C (no auto signal).
+    const hiWith = !hiRead || hiRead.trend === d, hiFlat = !!hiRead && hiRead.trend === 0;
+    const mainWith = main.trend === d || evDir === d;
+    const rank = { "A": 3, "B": 2, "C": 1, "—": 0 } as const;
+    const cap = (g: TradePlan["grade"], why: string) => { if (rank[grade] > rank[g]) { grade = g; cons.push(why); } };
+    if (hiFlat && main.trend === 0) cap("C", `الإطار الأعلى ${hiRead!.tf} والحالي ${tf} بلا اتجاه — إشارة ضعيفة`);
+    else if (hiFlat) cap("B", `الإطار الأعلى ${hiRead!.tf} بلا اتجاه`);
+    if (!(hiWith && mainWith)) cap("B", "لا توافق كامل بين الإطار الأعلى والحالي");
     const conf = Math.round(100 * pros.length / Math.max(1, pros.length + cons.length));
     return {
       action: grade === "—" || planBlockers.length ? "WAIT" : d === 1 ? "BUY" : "SELL", side: d === 1 ? "BUY" : "SELL",
