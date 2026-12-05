@@ -1912,6 +1912,17 @@ export default function TradingAnalysis() {
 
       <div className="flex-1 flex flex-col max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 gap-4">
 
+        {/* Signal Bot — mobile binary-options signals on live pairs */}
+        <Link href="/trading/bot"
+          className="flex items-center gap-3 rounded-2xl border border-orange-400/40 bg-gradient-to-l from-orange-500/20 to-transparent px-4 py-3 hover:border-orange-400/70 transition-colors">
+          <Zap className="w-5 h-5 text-orange-400 shrink-0" />
+          <div className="flex-1">
+            <div className="font-bold text-sm">بوت الإشارات — خيارات ثنائية على أزواج حية</div>
+            <div className="text-[11px] text-muted-foreground">اختر الزوج والفريم ← Claude يعطي صاعد/هابط ← سجل نتائج حقيقي</div>
+          </div>
+          <span className="text-xs font-bold text-orange-300">افتح ←</span>
+        </Link>
+
         {/* Pair & Timeframe Selector */}
         <div className="bg-card border border-border rounded-2xl p-4 space-y-4">
           <div>

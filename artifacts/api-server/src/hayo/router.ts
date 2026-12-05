@@ -7,7 +7,7 @@ import { router, publicProcedure, protectedProcedure, adminProcedure, tradingPro
 import { reverseEngineerRouter } from "./reverse-engineer-router";
 import { aiAgentRouter } from "./ai-agent-router";
 import { getTwelveDataKey, markKeyExhausted, isRateLimitError, rotateToNextKey, checkAndMarkIfDailyExhausted, getKeyStats } from "../lib/twelvedata-keys";
-import { fetchFromOanda, fetchFromYahoo, fetchFromBinance, fetchFromDukascopy, firstUsable, fetchRealtimePrice, dropFormingCandle } from "./market-data";
+import { fetchFromOanda, fetchFromYahoo, fetchFromBinance, fetchFromDukascopy, firstUsable, fetchRealtimePrice, dropFormingCandle, isFxMarketOpen } from "./market-data";
 import {
   calcSMA, calcEMA, calcRSI, calcMACD, calcBB, calcATR, calcStochastic,
   calcWilliamsR, calcPivotPoints, calcADX, calcStrategies, calcFilters, spreadCostPct, toUtcMs,
@@ -16,6 +16,7 @@ import {
 import { technicalVerdict as unifiedVerdict, aiDecisionGates, type VerdictInput } from "./tech-verdict";
 import { aiConsensus, aiLevelsProblem, MIN_AI_ANSWERS, type AiConsensus } from "./ai-consensus";
 import { computeMarketReading, readingText, intervalSeconds, type MarketReading } from "./market-reading";
+import { analyzeSignal, getSignalTrade, signalStats, BOT_PAIRS, BOT_FRAMES, BREAKEVEN_WR as BOT_BREAKEVEN_WR, type BotFrame } from "./signal-bot";
 import { decide, type TechDecision } from "./tech-decision";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "./pro-analysis";
 import { fxSpread } from "./fx-sim";
@@ -3457,6 +3458,30 @@ const root = document.getElementById('root');`;
 
   // ==================== Trading Analysis ====================
   tradingAnalysis: router({
+    // ── Signal Bot (mobile binary-options signals on LIVE pairs) ─────────
+    signalBotMeta: tradingProcedure.query(() => ({
+      pairs: Object.entries(BOT_PAIRS).map(([id, label]) => ({ id, label })),
+      frames: Object.keys(BOT_FRAMES),
+      marketOpen: isFxMarketOpen(),
+      breakevenWr: BOT_BREAKEVEN_WR,
+    })),
+    signalBotAnalyze: tradingProcedure
+      .input(z.object({
+        pair: z.enum(Object.keys(BOT_PAIRS) as [string, ...string[]]),
+        frame: z.enum(Object.keys(BOT_FRAMES) as [string, ...string[]]),
+        durationBy: z.enum(["frame", "ai"]).default("frame"),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        try { return await analyzeSignal(ctx.user.id, input.pair, input.frame as BotFrame, input.durationBy); }
+        catch (e: any) { throw new TRPCError({ code: "BAD_REQUEST", message: e?.message || "تعذّر التحليل" }); }
+      }),
+    signalBotTrade: tradingProcedure
+      .input(z.object({ id: z.number().int().positive() }))
+      .query(async ({ ctx, input }) => getSignalTrade(ctx.user.id, input.id)),
+    signalBotStats: tradingProcedure
+      .input(z.object({ scope: z.enum(["today", "all"]).default("today") }))
+      .query(async ({ ctx, input }) => signalStats(ctx.user.id, input.scope)),
+
     // ── Fetch Economic News (ForexFactory calendar) ─────────────
     economicNews: protectedProcedure.query(async () => {
       try {

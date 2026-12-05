@@ -25,6 +25,7 @@ import WarRoom from "./pages/WarRoom";
 import OfficeSuite from "./pages/OfficeSuite";
 import AppBuilder from "./pages/AppBuilder";
 import TradingAnalysis from "./pages/TradingAnalysis";
+import SignalBot from "./pages/SignalBot";
 import TradingBrokers from "./pages/TradingBrokers";
 import ReverseEngineer from "./pages/ReverseEngineer";
 import PentestEngine from "./pages/PentestEngine";
@@ -72,6 +73,9 @@ function Router() {
         </Route>
         <Route path="/app-builder">
           <ProtectedRoute><AppBuilder /></ProtectedRoute>
+        </Route>
+        <Route path="/trading/bot">
+          <ProtectedRoute><SignalBot /></ProtectedRoute>
         </Route>
         <Route path="/trading">
           <ProtectedRoute><TradingAnalysis /></ProtectedRoute>

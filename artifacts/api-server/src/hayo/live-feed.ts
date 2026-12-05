@@ -50,6 +50,26 @@ const FRESH_MS = 15_000;          // a tick older than this is not "live"
 const MINUTES_KEPT = 1500;        // > 1 day of 1-minute bars per instrument
 
 const ticks = new Map<string, LiveTick>();
+const TICK_HISTORY_MS = 40 * 60_000;              // ~40 min of raw ticks per instrument
+const tickHist = new Map<string, { at: number; bid: number }[]>();   // oldest-first, gap-free
+
+/** Raw ticks (bid) since `sinceMs`, oldest-first; [] when the stream has no gap-free history. */
+export function recentTicks(symbol: string, sinceMs: number): { at: number; bid: number }[] {
+  const h = tickHist.get(symbol);
+  if (!h || !h.length) return [];
+  let lo = 0, hi = h.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (h[m].at < sinceMs) lo = m + 1; else hi = m; }
+  return h.slice(lo);
+}
+
+/** The last tick at or before `atMs` (used to settle a binary trade at its exact expiry). */
+export function tickAt(symbol: string, atMs: number): { at: number; bid: number } | null {
+  const h = tickHist.get(symbol);
+  if (!h || !h.length || h[0].at > atMs) return null;
+  let lo = 0, hi = h.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (h[m].at <= atMs) lo = m; else hi = m - 1; }
+  return h[lo];
+}
 const minutes = new Map<string, MinuteBar[]>();   // oldest-first
 // Since when each instrument has been covered WITHOUT a gap (a bar built from
 // ticks is only trusted when the stream saw its whole life).
@@ -63,6 +83,12 @@ function onTick(symbol: string, bid: number, ask: number, at: number, source: st
   if (prev && prev.source !== source && (PRIORITY[prev.source] ?? 0) > (PRIORITY[source] ?? 0) && Date.now() - prev.at < FRESH_MS) return;
   if (!prev || at - prev.at > 30_000) coveredSince.set(symbol, at);   // first tick or a gap
   ticks.set(symbol, { price: bid, bid, ask, at, source });
+  // Rolling tick history (seconds-candles + exact binary settlement). Gaps reset it.
+  let hist = tickHist.get(symbol);
+  if (!hist || (hist.length && at - hist[hist.length - 1].at > 30_000)) { hist = []; tickHist.set(symbol, hist); }
+  if (!hist.length || at >= hist[hist.length - 1].at) hist.push({ at, bid });
+  const cut = at - TICK_HISTORY_MS;
+  if (hist.length > 64 && hist[0].at < cut) { let k = 0; while (k < hist.length && hist[k].at < cut) k++; hist.splice(0, k); }
   const start = Math.floor(at / 60_000) * 60_000;
   let bars = minutes.get(symbol);
   if (!bars) { bars = []; minutes.set(symbol, bars); }

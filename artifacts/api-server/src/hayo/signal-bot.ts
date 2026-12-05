@@ -1,0 +1,432 @@
+/**
+ * Signal Bot (بوت الإشارات) — mobile binary-options signal page on LIVE pairs.
+ *
+ * Flow: pick a live pair + frame → 8 readings from the platform's own engines
+ * (live ticks, closed candles, statistical S/R of market-reading.ts) → Claude
+ * picks HIGHER / LOWER (always a direction, by the owner's choice) and, when
+ * asked, the duration in candles (1–7) → entry = the live tick at that moment →
+ * the trade is settled by the real tick at its exact expiry and journaled, so the
+ * "Today" tab shows the bot's REAL win rate and longest loss streak.
+ *
+ * Seconds frames (5s/15s/30s) are built from the live tick stream (OANDA/Deriv);
+ * minute frames from closed candles. Live markets only — no OTC.
+ */
+import { db } from "@workspace/db";
+import { sql } from "drizzle-orm";
+import { fetchOhlcFallback, dropFormingCandle, isFxMarketOpen, fetchRealtimePrice } from "./market-data";
+import { startLiveFeed, liveTick, recentTicks, tickAt } from "./live-feed";
+import { computeMarketReading, type MarketReading } from "./market-reading";
+import { callProvider } from "./providers";
+
+export const BOT_PAIRS: Record<string, string> = {
+  EURUSD: "EUR/USD", GBPUSD: "GBP/USD", USDJPY: "USD/JPY", GBPJPY: "GBP/JPY", USDCHF: "USD/CHF",
+  AUDUSD: "AUD/USD", NZDUSD: "NZD/USD", USDCAD: "USD/CAD", EURGBP: "EUR/GBP", EURJPY: "EUR/JPY",
+  EURCHF: "EUR/CHF", AUDCAD: "AUD/CAD", XAUUSD: "XAU/USD", XAGUSD: "XAG/USD",
+};
+export const BOT_FRAMES: Record<string, number> = { "5s": 5, "15s": 15, "30s": 30, "1m": 60, "2m": 120, "3m": 180, "5m": 300, "15m": 900 };
+export type BotFrame = keyof typeof BOT_FRAMES;
+
+const PAYOUT = Number(process.env.HAYO_BOT_PAYOUT ?? 0.85);
+export const BREAKEVEN_WR = 1 / (1 + PAYOUT);
+
+export interface BotReading { key: string; label: string; value: string; lean: -1 | 0 | 1 }
+export interface BotTrade {
+  id: number; pair: string; frame: string; frameSec: number; durationSec: number;
+  direction: "HIGHER" | "LOWER"; confidence: number; entry: number; entryAt: number; expiryAt: number;
+  exitPrice: number | null; status: "open" | "win" | "loss" | "tie" | "void"; approx: boolean;
+  source: string; provider: string; reason: string; readings: BotReading[]; durationBy: "frame" | "ai";
+}
+
+interface Bar { t: number; o: number; h: number; l: number; c: number }
+
+function pipOf(pair: string): number {
+  if (pair === "XAUUSD") return 0.1;
+  if (pair === "XAGUSD") return 0.01;
+  return pair.endsWith("JPY") ? 0.01 : 0.0001;
+}
+export function decimalsOf(pair: string): number {
+  return pair === "XAUUSD" ? 2 : pair === "XAGUSD" ? 3 : pair.endsWith("JPY") ? 3 : 5;
+}
+
+// ── candles (closed only), small cache so repeated presses do not hammer the feeds ──
+const barCache = new Map<string, { at: number; bars: Bar[] }>();
+async function closedBars(symbol: string, interval: string, n: number): Promise<Bar[]> {
+  const key = `${symbol}|${interval}|${n}`;
+  const ttl = interval === "1min" ? 15_000 : 45_000;
+  const hit = barCache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.bars;
+  const r = await fetchOhlcFallback(symbol, interval, n);
+  if (!r || !Array.isArray(r.values) || !r.values.length) return hit?.bars ?? [];
+  const vals = dropFormingCandle(r.values, interval);
+  const toMs = (s: string) => Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? s : s.replace(" ", "T") + "Z");
+  const bars = [...vals].reverse().map((v: any) => ({
+    t: Math.floor(toMs(String(v.datetime)) / 1000), o: +v.open, h: +v.high, l: +v.low, c: +v.close,
+  })).filter(b => isFinite(b.t) && isFinite(b.c) && b.h >= b.l);
+  barCache.set(key, { at: Date.now(), bars });
+  return bars;
+}
+
+function aggregate(bars: Bar[], sec: number, nowSec: number): Bar[] {
+  const out: Bar[] = []; const cur = Math.floor(nowSec / sec);
+  for (const b of bars) {
+    const k = Math.floor(b.t / sec);
+    if (k >= cur) break;
+    const last = out[out.length - 1];
+    if (last && Math.floor(last.t / sec) === k) { last.h = Math.max(last.h, b.h); last.l = Math.min(last.l, b.l); last.c = b.c; }
+    else out.push({ t: k * sec, o: b.o, h: b.h, l: b.l, c: b.c });
+  }
+  return out;
+}
+
+/** Closed seconds-candles from the live tick stream (the forming bucket is excluded). */
+function tickBars(symbol: string, sec: number, count: number): Bar[] {
+  const now = Date.now(); const ms = sec * 1000;
+  const ticks = recentTicks(symbol, now - (count + 1) * ms);
+  const out: Bar[] = []; const cur = Math.floor(now / ms);
+  for (const tk of ticks) {
+    const k = Math.floor(tk.at / ms);
+    if (k >= cur) break;
+    const last = out[out.length - 1];
+    if (last && last.t === k * sec) { last.h = Math.max(last.h, tk.bid); last.l = Math.min(last.l, tk.bid); last.c = tk.bid; }
+    else {
+      // empty buckets between ticks repeat the last price (no trade = no move)
+      if (last) for (let g = last.t / sec + 1; g < k; g++) out.push({ t: g * sec, o: last.c, h: last.c, l: last.c, c: last.c });
+      out.push({ t: k * sec, o: tk.bid, h: tk.bid, l: tk.bid, c: tk.bid });
+    }
+  }
+  return out.slice(-count);
+}
+
+// ── indicators ──────────────────────────────────────────────────────────────
+function emaLast(c: number[], n: number): number { let e = c[0]; const k = 2 / (n + 1); for (let i = 1; i < c.length; i++) e = c[i] * k + e * (1 - k); return e; }
+function rsi(c: number[], n = 14): number {
+  if (c.length < n + 1) return 50;
+  let au = 0, ad = 0;
+  for (let i = 1; i <= n; i++) { const d = c[i] - c[i - 1]; au += Math.max(d, 0); ad += Math.max(-d, 0); }
+  au /= n; ad /= n;
+  for (let i = n + 1; i < c.length; i++) { const d = c[i] - c[i - 1]; au = (au * (n - 1) + Math.max(d, 0)) / n; ad = (ad * (n - 1) + Math.max(-d, 0)) / n; }
+  return ad === 0 ? (au === 0 ? 50 : 100) : 100 - 100 / (1 + au / ad);
+}
+function macdHist(c: number[]): { h: number; prev: number } {
+  if (c.length < 40) return { h: 0, prev: 0 };
+  const line: number[] = []; let e12 = c[0], e26 = c[0];
+  for (const x of c) { e12 = x * (2 / 13) + e12 * (11 / 13); e26 = x * (2 / 27) + e26 * (25 / 27); line.push(e12 - e26); }
+  let s = line[0]; const sig: number[] = [];
+  for (const x of line) { s = x * 0.2 + s * 0.8; sig.push(s); }
+  const n = line.length;
+  return { h: line[n - 1] - sig[n - 1], prev: line[n - 2] - sig[n - 2] };
+}
+function atr(b: Bar[], n = 14): number {
+  if (b.length < n + 1) return 0;
+  let s = 0;
+  for (let i = b.length - n; i < b.length; i++) s += Math.max(b[i].h - b[i].l, Math.abs(b[i].h - b[i - 1].c), Math.abs(b[i].l - b[i - 1].c));
+  return s / n;
+}
+
+function sessionNow(d = new Date()): { name: string; liquid: boolean } {
+  const h = d.getUTCHours();
+  const london = h >= 7 && h < 16, ny = h >= 12 && h < 21, tokyo = h >= 0 && h < 9, sydney = h >= 21 || h < 6;
+  if (london && ny) return { name: "لندن + نيويورك (سيولة عالية)", liquid: true };
+  if (london) return { name: "لندن", liquid: true };
+  if (ny) return { name: "نيويورك", liquid: true };
+  if (tokyo) return { name: "طوكيو", liquid: false };
+  if (sydney) return { name: "سيدني (سيولة منخفضة)", liquid: false };
+  return { name: "بين الجلسات", liquid: false };
+}
+
+const sgn = (x: number): -1 | 0 | 1 => (x > 0 ? 1 : x < 0 ? -1 : 0);
+
+// ── storage: Postgres when available, memory otherwise ──────────────────────
+let schemaReady = false;
+const mem: BotTrade[] = [];
+async function ensureSchema(): Promise<void> {
+  if (!db || schemaReady) return;
+  await db.execute(sql.raw(`
+    CREATE TABLE IF NOT EXISTS "signalBotTrades" (
+      "id" serial PRIMARY KEY, "userId" integer, "pair" varchar(10) NOT NULL, "frame" varchar(4) NOT NULL,
+      "frameSec" integer NOT NULL, "durationSec" integer NOT NULL, "durationBy" varchar(6) NOT NULL DEFAULT 'frame',
+      "direction" varchar(6) NOT NULL, "confidence" integer NOT NULL DEFAULT 0,
+      "entry" double precision NOT NULL, "entryAt" bigint NOT NULL, "expiryAt" bigint NOT NULL,
+      "exitPrice" double precision, "status" varchar(6) NOT NULL DEFAULT 'open', "approx" boolean NOT NULL DEFAULT false,
+      "source" varchar(24), "provider" varchar(24), "reason" text, "readings" text,
+      "createdAt" timestamp NOT NULL DEFAULT now()
+    )`));
+  await db.execute(sql.raw(`CREATE INDEX IF NOT EXISTS "signalBotTrades_user_entry" ON "signalBotTrades" ("userId", "entryAt")`));
+  schemaReady = true;
+}
+function rowToTrade(r: any): BotTrade {
+  let readings: BotReading[] = [];
+  try { readings = JSON.parse(r.readings || "[]"); } catch { /* keep [] */ }
+  return {
+    id: Number(r.id), pair: r.pair, frame: r.frame, frameSec: Number(r.frameSec), durationSec: Number(r.durationSec),
+    direction: r.direction, confidence: Number(r.confidence), entry: Number(r.entry), entryAt: Number(r.entryAt),
+    expiryAt: Number(r.expiryAt), exitPrice: r.exitPrice === null || r.exitPrice === undefined ? null : Number(r.exitPrice),
+    status: r.status, approx: !!r.approx, source: r.source ?? "", provider: r.provider ?? "", reason: r.reason ?? "",
+    readings, durationBy: r.durationBy === "ai" ? "ai" : "frame",
+  };
+}
+async function insertTrade(userId: number, t: Omit<BotTrade, "id">): Promise<number> {
+  if (db) {
+    await ensureSchema();
+    const res: any = await db.execute(sql`INSERT INTO "signalBotTrades"
+      ("userId","pair","frame","frameSec","durationSec","durationBy","direction","confidence","entry","entryAt","expiryAt","status","source","provider","reason","readings")
+      VALUES (${userId}, ${t.pair}, ${t.frame}, ${t.frameSec}, ${t.durationSec}, ${t.durationBy}, ${t.direction}, ${t.confidence},
+              ${t.entry}, ${t.entryAt}, ${t.expiryAt}, 'open', ${t.source}, ${t.provider}, ${t.reason}, ${JSON.stringify(t.readings)})
+      RETURNING "id"`);
+    return Number((res.rows ?? res)[0]?.id ?? 0);
+  }
+  const id = mem.length + 1; mem.push({ ...t, id, ...({ userId } as any) }); return id;
+}
+async function getTrade(userId: number, id: number): Promise<BotTrade | null> {
+  if (db) {
+    await ensureSchema();
+    const res: any = await db.execute(sql`SELECT * FROM "signalBotTrades" WHERE "id" = ${id} AND "userId" = ${userId} LIMIT 1`);
+    const r = (res.rows ?? res)[0];
+    return r ? rowToTrade(r) : null;
+  }
+  const t = mem.find(x => x.id === id && (x as any).userId === userId);
+  return t ? { ...t } : null;
+}
+async function saveResult(id: number, exitPrice: number | null, status: BotTrade["status"], approx: boolean): Promise<void> {
+  if (db) {
+    await db.execute(sql`UPDATE "signalBotTrades" SET "exitPrice" = ${exitPrice}, "status" = ${status}, "approx" = ${approx}
+      WHERE "id" = ${id} AND "status" = 'open'`);
+    return;
+  }
+  const t = mem.find(x => x.id === id);
+  if (t && t.status === "open") { t.exitPrice = exitPrice; t.status = status; t.approx = approx; }
+}
+async function listTrades(userId: number, sinceMs: number): Promise<BotTrade[]> {
+  if (db) {
+    await ensureSchema();
+    const res: any = await db.execute(sql`SELECT * FROM "signalBotTrades" WHERE "userId" = ${userId} AND "entryAt" >= ${sinceMs} ORDER BY "entryAt" ASC LIMIT 2000`);
+    return (res.rows ?? res).map(rowToTrade);
+  }
+  return mem.filter(x => (x as any).userId === userId && x.entryAt >= sinceMs).map(x => ({ ...x }));
+}
+
+// ── settlement: the real tick at the exact expiry ───────────────────────────
+async function settle(t: BotTrade): Promise<BotTrade> {
+  if (t.status !== "open" || Date.now() < t.expiryAt) return t;
+  const symbol = BOT_PAIRS[t.pair];
+  let exit: number | null = null, approx = false;
+  const tk = tickAt(symbol, t.expiryAt);
+  if (tk && t.expiryAt - tk.at <= 10_000 && tk.at >= t.entryAt) exit = tk.bid;
+  if (exit === null) {
+    const live = liveTick(symbol);
+    if (live && live.at - t.expiryAt <= 5_000) exit = live.price;
+    else {
+      // missed the exact moment (server restart / feed gap): best available price, flagged
+      const rt = await fetchRealtimePrice(symbol, { skipTwelveData: true }).catch(() => null);
+      if (rt && Date.now() - t.expiryAt < 30 * 60_000) { exit = rt.price; approx = true; }
+    }
+  }
+  if (exit === null) { await saveResult(t.id, null, "void", true); return { ...t, status: "void", approx: true }; }
+  const pip = pipOf(t.pair) / 10;                       // half-pipette tolerance for float noise
+  const d = exit - t.entry;
+  const status: BotTrade["status"] = Math.abs(d) < pip * 0.05 ? "tie" : (d > 0) === (t.direction === "HIGHER") ? "win" : "loss";
+  await saveResult(t.id, exit, status, approx);
+  return { ...t, exitPrice: exit, status, approx };
+}
+
+// ── analysis ────────────────────────────────────────────────────────────────
+export interface BotAnalysis {
+  trade: BotTrade; pairLabel: string; frameLabel: string; decimals: number; price: number;
+  levels: { price: number; side: "support" | "resistance"; tf: string; tier: string }[];
+  spark: number[]; breakevenWr: number; aiUsed: boolean;
+}
+
+export async function analyzeSignal(userId: number, pair: string, frame: BotFrame, durationBy: "frame" | "ai"): Promise<BotAnalysis> {
+  const symbol = BOT_PAIRS[pair];
+  if (!symbol) throw new Error("زوج غير مدعوم");
+  const frameSec = BOT_FRAMES[frame];
+  if (!frameSec) throw new Error("فريم غير مدعوم");
+  if (!isFxMarketOpen()) throw new Error("السوق مغلق الآن (عطلة نهاية الأسبوع) — الأزواج الحية تعمل من الأحد 21:00 إلى الجمعة 21:00 UTC");
+  startLiveFeed();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const isSec = frameSec < 60;
+  if (isSec && !liveTick(symbol, 5_000)) throw new Error("لا يوجد بث أسعار حي لحظي لهذا الزوج الآن — فريمات الثواني تحتاجه. جرّب فريم دقيقة أو أكثر");
+
+  // frame bars + context bars (levels / EMA200) + higher-timeframe trend
+  const ctxInterval = frameSec <= 180 ? "1min" : frameSec === 300 ? "5min" : "15min";
+  const ctxBase = frameSec <= 180 ? 60 : frameSec;
+  const trendInterval = frameSec >= 900 ? "4h" : "1h";
+  const [ctx, htf] = await Promise.all([
+    closedBars(symbol, ctxInterval, ctxInterval === "1min" ? 600 : 300),
+    closedBars(symbol, trendInterval, 120),
+  ]);
+  if (ctx.length < 60) throw new Error("بيانات الشموع غير كافية الآن — حاول بعد لحظات");
+  const bars = isSec ? tickBars(symbol, frameSec, 150) : frameSec === 60 || frameSec === 300 || frameSec === 900 ? ctx : aggregate(ctx, frameSec, nowSec);
+  if (bars.length < 20) throw new Error(isSec ? "البث الحي بدأ للتو — انتظر دقيقة حتى تتكوّن شموع الثواني" : "بيانات غير كافية");
+  const closes = bars.map(b => b.c), ctxCloses = ctx.map(b => b.c);
+  const pip = pipOf(pair), dec = decimalsOf(pair);
+  const live = liveTick(symbol);
+  const px = live?.price ?? closes[closes.length - 1];
+  const pipsTxt = (x: number) => `${(x / pip).toFixed(1)} نقطة`;
+
+  let mr: MarketReading | null = null;
+  try { mr = computeMarketReading(ctx.map(b => ({ time: b.t, open: b.o, high: b.h, low: b.l, close: b.c })), ctxBase, dec); } catch { mr = null; }
+
+  const R: BotReading[] = [];
+  // 1) higher-timeframe trend
+  {
+    const hc = htf.map(b => b.c);
+    let lean: -1 | 0 | 1 = 0, v = "غير متاح";
+    if (hc.length >= 50) {
+      const e20 = emaLast(hc, 20), e50 = emaLast(hc, 50), last = hc[hc.length - 1];
+      lean = last > e20 && e20 > e50 ? 1 : last < e20 && e20 < e50 ? -1 : 0;
+      v = lean > 0 ? "صاعد" : lean < 0 ? "هابط" : "عرضي";
+    }
+    R.push({ key: "trend", label: `الاتجاه · ${trendInterval}`, value: v, lean });
+  }
+  // 2) nearest statistical support / resistance
+  {
+    const s = mr?.nearestSupport, r = mr?.nearestResistance;
+    const ds = s ? px - s.price : Infinity, dr = r ? r.price - px : Infinity;
+    let lean: -1 | 0 | 1 = 0, v = "لا مستوى قريب";
+    if (ds < dr && s) { v = `دعم ${s.tf} على بعد ${pipsTxt(ds)}`; lean = s.distAtr <= 1 ? 1 : 0; }
+    else if (r) { v = `مقاومة ${r.tf} على بعد ${pipsTxt(dr)}`; lean = r.distAtr <= 1 ? -1 : 0; }
+    R.push({ key: "level", label: "الدعم / المقاومة", value: v, lean });
+  }
+  // 3) move over the last frame
+  {
+    const b = bars[bars.length - 1]; const mv = b.c - b.o;
+    R.push({ key: "move", label: `الحركة خلال ${frame}`, value: `${mv >= 0 ? "+" : ""}${(mv / pip).toFixed(1)} نقطة`, lean: Math.abs(mv) < pip * 0.1 ? 0 : sgn(mv) });
+  }
+  // 4) momentum (MACD histogram + its slope)
+  {
+    const m = macdHist(closes); const rising = m.h > m.prev;
+    const lean: -1 | 0 | 1 = m.h > 0 && rising ? 1 : m.h < 0 && !rising ? -1 : 0;
+    R.push({ key: "momentum", label: "الزخم", value: lean > 0 ? "صاعد يتسارع" : lean < 0 ? "هابط يتسارع" : m.h > 0 ? "صاعد يتباطأ" : "هابط يتباطأ", lean });
+  }
+  // 5) session
+  {
+    const s = sessionNow();
+    R.push({ key: "session", label: "الجلسة", value: s.name, lean: 0 });
+  }
+  // 6) EMA 50 / 200 (context bars)
+  {
+    let lean: -1 | 0 | 1 = 0, v = "غير كافٍ";
+    if (ctxCloses.length >= 200) {
+      const e50 = emaLast(ctxCloses, 50), e200 = emaLast(ctxCloses, 200);
+      lean = sgn(e50 - e200); v = lean > 0 ? "EMA50 فوق EMA200" : "EMA50 تحت EMA200";
+    }
+    R.push({ key: "ema", label: "EMA 50/200", value: v, lean });
+  }
+  // 7) price at a level
+  {
+    const a = mr?.atLevel; const at = atr(ctx);
+    let lean: -1 | 0 | 1 = 0, v = "ليس عند مستوى";
+    if (a) { lean = a.side === "support" ? 1 : -1; v = `عند ${a.side === "support" ? "دعم" : "مقاومة"} ${a.tf} درجة ${a.tier}`; }
+    else if (mr && at > 0) {
+      const near = mr.levels.filter(l => Math.abs(l.price - px) <= 0.3 * at).sort((x, y) => Math.abs(x.price - px) - Math.abs(y.price - px))[0];
+      if (near) { lean = near.side === "support" ? 1 : -1; v = `قرب ${near.side === "support" ? "دعم" : "مقاومة"} ${near.tf} درجة ${near.tier}`; }
+    }
+    R.push({ key: "atLevel", label: "السعر عند مستوى", value: v, lean });
+  }
+  // 8) RSI(14) on the frame + extreme tags
+  {
+    const r = rsi(closes, 14);
+    const hot = (mr?.extremes ?? []).filter(e => e.state).map(e => e.label.split(" ")[0]);
+    R.push({ key: "rsi", label: `RSI ${r.toFixed(0)}`, value: hot.length ? `قيم متطرفة: ${hot.slice(0, 3).join("، ")}` : r > 70 ? "تشبع شرائي" : r < 30 ? "تشبع بيعي" : "محايد", lean: r < 30 ? 1 : r > 70 ? -1 : 0 });
+  }
+
+  // deterministic fallback score (also shown to the AI)
+  const W: Record<string, number> = { trend: 1, level: 1, move: 0.5, momentum: 1, session: 0, ema: 1, atLevel: 1.5, rsi: 1 };
+  const score = R.reduce((a, x) => a + W[x.key] * x.lean, 0);
+  let direction: "HIGHER" | "LOWER" = score > 0 ? "HIGHER" : score < 0 ? "LOWER" : (bars[bars.length - 1].c >= bars[bars.length - 1].o ? "HIGHER" : "LOWER");
+  let candles = 1, confidence = Math.min(90, 50 + Math.round(Math.abs(score) * 6)), reason = "قرار فني من مجموع القراءات (لم يتوفر رد الذكاء الاصطناعي)", provider = "technical", aiUsed = false;
+
+  // Claude decides (always a direction)
+  try {
+    const sys = `You are a binary-options analyst for LIVE forex pairs (not OTC). You receive 8 readings, recent closed candles of the trading frame, statistical support/resistance levels and the live price.
+Decide the direction of price at expiry: HIGHER or LOWER. You MUST choose one — "wait" is not allowed.
+${durationBy === "ai" ? `Also choose the expiry in candles of the frame (integer 1-7): short when price sits at a level and is reacting, longer when the higher trend and momentum agree.` : `The expiry is fixed at 1 candle of the frame.`}
+Rules: do not call LOWER right above a nearby support or HIGHER right under a nearby resistance unless momentum clearly breaks it; weigh the higher-timeframe trend; extreme oscillator values favour a short reversal.
+Reply with JSON only: {"direction":"HIGHER"|"LOWER","candles":1-7,"confidence":50-95,"reason":"one or two short sentences in Arabic"}`;
+    const lastBars = bars.slice(-20).map(b => `${b.o.toFixed(dec)} ${b.h.toFixed(dec)} ${b.l.toFixed(dec)} ${b.c.toFixed(dec)}`).join("\n");
+    const lv = (mr?.levels ?? []).map(l => `${l.side} ${l.tf} ${l.price.toFixed(dec)} tier ${l.tier} (${((l.price - px) / pip).toFixed(1)} pips)`).join("\n") || "none near";
+    const msg = `Pair ${symbol} live · frame ${frame} · live price ${px.toFixed(dec)} · pip ${pip}
+Readings:
+${R.map(x => `- ${x.label}: ${x.value} (lean ${x.lean})`).join("\n")}
+Technical score (sum of weighted leans, + = higher): ${score.toFixed(1)}
+Levels:
+${lv}
+Last 20 closed ${frame} candles (O H L C, oldest first):
+${lastBars}`;
+    const res = await Promise.race([
+      callProvider("claude", sys, msg),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("AI timeout")), 25_000)),
+    ]);
+    const m = String(res.content || "").match(/\{[\s\S]*\}/);
+    if (m) {
+      const j = JSON.parse(m[0]);
+      if (j.direction === "HIGHER" || j.direction === "LOWER") {
+        direction = j.direction; aiUsed = true; provider = String(res.provider || "claude");
+        const c = Math.round(Number(j.candles)); if (durationBy === "ai" && c >= 1 && c <= 7) candles = c;
+        const cf = Math.round(Number(j.confidence)); if (cf >= 1 && cf <= 100) confidence = cf;
+        if (typeof j.reason === "string" && j.reason.trim()) reason = j.reason.trim().slice(0, 300);
+      }
+    }
+  } catch (e: any) { console.warn("[SignalBot] AI:", e?.message?.slice(0, 100)); }
+  if (durationBy === "ai" && !aiUsed) candles = Math.abs(score) >= 3 ? 3 : 1;
+
+  // entry = the live tick NOW (after the analysis), expiry = entry + N candles of the frame
+  const entryTick = liveTick(symbol, 5_000);
+  let entry = entryTick?.price ?? NaN, source = entryTick?.source ?? "";
+  if (!isFinite(entry)) {
+    if (isSec) throw new Error("انقطع البث الحي لحظة الدخول — أعد المحاولة");
+    const rt = await fetchRealtimePrice(symbol, { skipTwelveData: true }).catch(() => null);
+    if (!rt) throw new Error("تعذّر الحصول على السعر الحي للدخول");
+    entry = rt.price; source = rt.source;
+  }
+  const entryAt = Date.now();
+  const durationSec = frameSec * candles;
+  const base: Omit<BotTrade, "id"> = {
+    pair, frame, frameSec, durationSec, direction, confidence, entry, entryAt, expiryAt: entryAt + durationSec * 1000,
+    exitPrice: null, status: "open", approx: false, source, provider, reason, readings: R, durationBy,
+  };
+  const id = await insertTrade(userId, base);
+  const trade: BotTrade = { ...base, id };
+  setTimeout(() => { void settle(trade).catch(e => console.warn("[SignalBot] settle:", e?.message)); }, durationSec * 1000 + 800);
+
+  return {
+    trade, pairLabel: symbol, frameLabel: frame, decimals: dec, price: entry,
+    levels: (mr?.levels ?? []).map(l => ({ price: l.price, side: l.side, tf: l.tf, tier: l.tier })),
+    spark: closes.slice(-40), breakevenWr: BREAKEVEN_WR, aiUsed,
+  };
+}
+
+/** One trade (settled lazily if its timer was missed). */
+export async function getSignalTrade(userId: number, id: number): Promise<BotTrade | null> {
+  const t = await getTrade(userId, id);
+  if (!t) return null;
+  return t.status === "open" && Date.now() >= t.expiryAt + 1500 ? settle(t) : t;
+}
+
+export interface BotStats {
+  trades: number; wins: number; losses: number; ties: number; voids: number; open: number;
+  winRate: number | null; maxLossStreak: number; currentLossStreak: number; breakevenWr: number; payout: number;
+  byFrame: { frame: string; trades: number; wins: number; winRate: number | null }[];
+  recent: BotTrade[];
+}
+
+/** Today's (UTC) journal + all-time summary for the user. */
+export async function signalStats(userId: number, scope: "today" | "all"): Promise<BotStats> {
+  const since = scope === "today" ? new Date(new Date().toISOString().slice(0, 10) + "T00:00:00Z").getTime() : 0;
+  let list = await listTrades(userId, since);
+  const late = list.filter(t => t.status === "open" && Date.now() >= t.expiryAt + 1500);
+  if (late.length) { const done = await Promise.all(late.map(settle)); const m = new Map(done.map(t => [t.id, t])); list = list.map(t => m.get(t.id) ?? t); }
+  const wins = list.filter(t => t.status === "win").length, losses = list.filter(t => t.status === "loss").length;
+  let run = 0, maxRun = 0;
+  for (const t of list) { if (t.status === "loss") { run++; maxRun = Math.max(maxRun, run); } else if (t.status === "win") run = 0; }
+  const frames = [...new Set(list.map(t => t.frame))];
+  return {
+    trades: list.length, wins, losses, ties: list.filter(t => t.status === "tie").length, voids: list.filter(t => t.status === "void").length,
+    open: list.filter(t => t.status === "open").length,
+    winRate: wins + losses ? wins / (wins + losses) : null, maxLossStreak: maxRun, currentLossStreak: run,
+    breakevenWr: BREAKEVEN_WR, payout: PAYOUT,
+    byFrame: frames.map(f => { const x = list.filter(t => t.frame === f); const w = x.filter(t => t.status === "win").length, l = x.filter(t => t.status === "loss").length; return { frame: f, trades: x.length, wins: w, winRate: w + l ? w / (w + l) : null }; }),
+    recent: list.slice(-30).reverse(),
+  };
+}
