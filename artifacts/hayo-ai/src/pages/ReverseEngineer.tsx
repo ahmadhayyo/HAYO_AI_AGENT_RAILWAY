@@ -515,7 +515,7 @@ export default function ReverseEngineer(){
   const efRef=useRef<HTMLInputElement>(null);
   const cfRef=useRef<HTMLInputElement>(null);
   const editBufRef=useRef<File|null>(null);
-  type Tab="analyze"|"clone"|"edit"|"intel"|"forensics"|"cloudpen";
+  type Tab="analyze"|"clone"|"edit"|"intel"|"forensics"|"cloudpen"|"strix";
   const[tab,setTab]=useState<Tab>("analyze");
 
   // Disclaimer
@@ -1316,7 +1316,7 @@ export default function ReverseEngineer(){
   const[tools,setTools]=useState<any>(null);
   const loadTools=async()=>{setShowTools(t=>!t);if(tools)return;try{const r=await fetch("/api/reverse/check-tools",{credentials:"include"});const d=await r.json();setTools(d);}catch{}};
 
-  const tabs:{id:Tab;label:string;icon:any}[]=[{id:"analyze",label:"تحليل",icon:Eye},{id:"clone",label:"استنساخ",icon:GitBranch},{id:"edit",label:"تحرير & بناء",icon:Hammer},{id:"intel",label:"استخبارات",icon:Fingerprint},{id:"forensics",label:"طب شرعي",icon:Microscope},{id:"cloudpen",label:"اختراق سحابي",icon:Database}];
+  const tabs:{id:Tab;label:string;icon:any}[]=[{id:"analyze",label:"تحليل",icon:Eye},{id:"clone",label:"استنساخ",icon:GitBranch},{id:"edit",label:"تحرير & بناء",icon:Hammer},{id:"intel",label:"استخبارات",icon:Fingerprint},{id:"forensics",label:"طب شرعي",icon:Microscope},{id:"cloudpen",label:"اختراق سحابي",icon:Database},{id:"strix",label:"Strix",icon:Bug}];
 
   // ═══ PLAN GATE — Professional & Business subscribers only ═══
   if(planResolved && !planAllowed){
@@ -4498,6 +4498,8 @@ export default function ReverseEngineer(){
         </>}
       </div>}
 
+      {tab==="strix"&&<StrixPanel/>}
+
       {/* Native (.so) analysis result dialog */}
       <Dialog open={nativeOpen} onOpenChange={setNativeOpen}>
         <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto" dir="rtl">
@@ -4527,4 +4529,200 @@ export default function ReverseEngineer(){
 
     </div>
   </DashboardLayout>);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Strix — autonomous AI pentest agents (usestrix/strix) running on the owner's
+// PC, driven through /api/strix/* → Cloudflare tunnel → local engine (Docker).
+// Nothing simulated: every scan runs the real `strix` agents and returns real,
+// validated findings.
+// ═══════════════════════════════════════════════════════════════════════════
+type StrixEngine={online:boolean;registeredAt:number|null;host:string|null};
+type StrixHealth={ok:boolean;strix?:string|null;docker?:boolean;omniroute?:boolean;llm?:string;error?:string};
+type StrixFinding={title?:string;severity?:string;description?:string;[k:string]:any};
+
+function sevColor(s?:string){
+  const k=(s||"").toLowerCase();
+  if(k.includes("crit"))return"bg-red-600/20 text-red-300 border-red-600/40";
+  if(k.includes("high"))return"bg-orange-500/20 text-orange-300 border-orange-500/40";
+  if(k.includes("med"))return"bg-amber-500/20 text-amber-300 border-amber-500/40";
+  if(k.includes("low"))return"bg-sky-500/20 text-sky-300 border-sky-500/40";
+  return"bg-muted/30 text-muted-foreground border-border/50";
+}
+
+function StrixPanel(){
+  const [engine,setEngine]=useState<StrixEngine|null>(null);
+  const [health,setHealth]=useState<StrixHealth|null>(null);
+  const [checking,setChecking]=useState(false);
+  const [target,setTarget]=useState("");
+  const [instruction,setInstruction]=useState("");
+  const [model,setModel]=useState("openai/cc/claude-sonnet-4-6");
+  const [scanMode,setScanMode]=useState("");
+  const [scanId,setScanId]=useState<string|null>(null);
+  const [status,setStatus]=useState<string>("idle");   // idle|running|done|failed|stopped
+  const [logs,setLogs]=useState<string[]>([]);
+  const [findings,setFindings]=useState<StrixFinding[]>([]);
+  const esRef=useRef<EventSource|null>(null);
+  const logRef=useRef<HTMLDivElement|null>(null);
+
+  const refreshEngine=useCallback(async()=>{
+    setChecking(true);
+    try{
+      const e=await fetch("/api/strix/engine").then(r=>r.json());
+      setEngine(e);
+      if(e?.online){
+        try{ const h=await fetch("/api/strix/health").then(r=>r.json()); setHealth(h); }
+        catch{ setHealth({ok:false,error:"تعذّر الوصول إلى المحرك"}); }
+      } else setHealth(null);
+    }catch{ setEngine({online:false,registeredAt:null,host:null}); setHealth(null); }
+    finally{ setChecking(false); }
+  },[]);
+
+  useEffect(()=>{ refreshEngine(); const t=setInterval(refreshEngine,15000); return()=>clearInterval(t); },[refreshEngine]);
+  useEffect(()=>{ if(logRef.current) logRef.current.scrollTop=logRef.current.scrollHeight; },[logs]);
+  useEffect(()=>()=>{ esRef.current?.close(); },[]);
+
+  function stream(id:string){
+    esRef.current?.close();
+    const es=new EventSource("/api/strix/scan/"+encodeURIComponent(id)+"/stream");
+    esRef.current=es;
+    es.onmessage=(ev)=>{
+      let m:any; try{ m=JSON.parse(ev.data); }catch{ return; }
+      if(m.type==="log") setLogs(p=>[...p.slice(-3000),m.line]);
+      else if(m.type==="status"){ setStatus(m.status); }
+      else if(m.type==="error"){ setLogs(p=>[...p,"[ERROR] "+(m.message||"")]); setStatus("failed"); }
+      else if(m.type==="done"){ es.close(); fetchResult(id); }
+    };
+    es.onerror=()=>{ es.close(); };
+  }
+
+  async function fetchResult(id:string){
+    try{
+      const r=await fetch("/api/strix/scan/"+encodeURIComponent(id)).then(r=>r.json());
+      if(r.status) setStatus(r.status);
+      if(Array.isArray(r.findings)) setFindings(r.findings);
+    }catch{}
+  }
+
+  async function startScan(){
+    if(!target.trim()){ toast.error("أدخل الهدف (URL أو مستودع أو مسار)"); return; }
+    setLogs([]); setFindings([]); setStatus("running"); setScanId(null);
+    try{
+      const body:any={target:target.trim(),model};
+      if(instruction.trim()) body.instruction=instruction.trim();
+      if(scanMode.trim()) body.scanMode=scanMode.trim();
+      const r=await fetch("/api/strix/scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      const d=await r.json();
+      if(!r.ok){ setStatus("failed"); toast.error(d.error||"فشل بدء الفحص"); setLogs([`[ERROR] ${d.error||r.status}`]); return; }
+      setScanId(d.scanId); toast.success("بدأ الفحص"); stream(d.scanId);
+    }catch{ setStatus("failed"); toast.error("المحرك غير متصل — شغّل محرك Strix على حاسوبك"); }
+  }
+
+  async function stopScan(){
+    if(!scanId) return;
+    try{ await fetch("/api/strix/scan/"+encodeURIComponent(scanId)+"/stop",{method:"POST"}); }catch{}
+    esRef.current?.close(); setStatus("stopped"); toast.info("أُوقف الفحص");
+  }
+
+  const online=!!engine?.online;
+  const ready=online&&health?.ok&&health?.docker;
+  const running=status==="running";
+
+  return(<div className="flex-1 flex flex-col gap-4 min-h-0 overflow-y-auto" dir="rtl">
+    {/* Header + engine status */}
+    <div className="flex items-center justify-between flex-wrap gap-3 p-4 rounded-xl bg-gradient-to-l from-orange-500/10 to-red-500/5 border border-orange-500/20">
+      <div className="flex items-center gap-3">
+        <div className="p-2 rounded-lg bg-orange-500/15 border border-orange-500/30"><Bug className="w-6 h-6 text-orange-400"/></div>
+        <div>
+          <div className="text-base font-bold flex items-center gap-2">Strix <span className="text-[10px] font-normal px-1.5 py-0.5 rounded bg-orange-500/15 text-orange-300 border border-orange-500/30">وكلاء اختراق ذاتيون</span></div>
+          <div className="text-xs text-muted-foreground">اختبار اختراق مؤتمت يعمل على حاسوبك عبر Docker — نتائج حقيقية مُتحقَّق منها</div>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 text-xs">
+        <span className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${online?"bg-emerald-500/15 text-emerald-300 border-emerald-500/30":"bg-red-500/15 text-red-300 border-red-500/30"}`}>
+          <Activity className="w-3.5 h-3.5"/>{online?"المحرك متصل":"المحرك غير متصل"}{engine?.host?` · ${engine.host}`:""}
+        </span>
+        <Button variant="outline" size="sm" onClick={refreshEngine} disabled={checking} className="h-7 gap-1 text-xs">
+          {checking?<Loader2 className="w-3.5 h-3.5 animate-spin"/>:<Zap className="w-3.5 h-3.5"/>}تحديث
+        </Button>
+      </div>
+    </div>
+
+    {/* Health detail */}
+    {online&&health&&<div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+      <div className={`p-2 rounded-lg border text-center ${health.docker?"bg-emerald-500/10 border-emerald-500/30":"bg-red-500/10 border-red-500/30"}`}><div className="text-[10px] text-muted-foreground">Docker</div><div className={`text-xs font-bold ${health.docker?"text-emerald-300":"text-red-300"}`}>{health.docker?"يعمل":"متوقف"}</div></div>
+      <div className={`p-2 rounded-lg border text-center ${health.strix?"bg-emerald-500/10 border-emerald-500/30":"bg-red-500/10 border-red-500/30"}`}><div className="text-[10px] text-muted-foreground">Strix</div><div className={`text-xs font-bold ${health.strix?"text-emerald-300":"text-red-300"}`}>{health.strix||"مفقود"}</div></div>
+      <div className={`p-2 rounded-lg border text-center ${health.omniroute?"bg-emerald-500/10 border-emerald-500/30":"bg-amber-500/10 border-amber-500/30"}`}><div className="text-[10px] text-muted-foreground">OmniRoute</div><div className={`text-xs font-bold ${health.omniroute?"text-emerald-300":"text-amber-300"}`}>{health.omniroute?"متصل":"غير متصل"}</div></div>
+      <div className="p-2 rounded-lg border bg-muted/20 border-border/50 text-center"><div className="text-[10px] text-muted-foreground">النموذج</div><div className="text-xs font-bold text-foreground truncate" title={health.llm}>{health.llm||model}</div></div>
+    </div>}
+
+    {!online&&<div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-xs text-amber-200 flex items-start gap-2">
+      <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0"/>
+      <div>محرك Strix غير متصل. على حاسوبك: شغّل Docker Desktop و OmniRoute، ثم افتح <span className="font-mono bg-black/30 px-1 rounded">C:\STRIX_ENGINE\start-engine.bat</span>. سيسجّل المحرك نفسه تلقائياً هنا.</div>
+    </div>}
+
+    {/* Scan form */}
+    <div className="p-4 rounded-xl bg-muted/10 border border-border/50 space-y-3">
+      <div>
+        <label className="text-xs font-semibold text-muted-foreground mb-1 block">الهدف — URL أو مستودع Git أو مسار محلي</label>
+        <input value={target} onChange={e=>setTarget(e.target.value)} disabled={running} placeholder="https://example.com  ·  https://github.com/org/repo  ·  ./path" dir="ltr"
+          className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm font-mono focus:border-orange-500/60 outline-none disabled:opacity-50"/>
+      </div>
+      <div>
+        <label className="text-xs font-semibold text-muted-foreground mb-1 block">تعليمات إضافية (اختياري)</label>
+        <textarea value={instruction} onChange={e=>setInstruction(e.target.value)} disabled={running} rows={2} placeholder="مثال: ركّز على ثغرات المصادقة و IDOR فقط"
+          className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm focus:border-orange-500/60 outline-none resize-y disabled:opacity-50"/>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div>
+          <label className="text-xs font-semibold text-muted-foreground mb-1 block">النموذج (عبر OmniRoute)</label>
+          <input value={model} onChange={e=>setModel(e.target.value)} disabled={running} dir="ltr"
+            className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm font-mono focus:border-orange-500/60 outline-none disabled:opacity-50"/>
+        </div>
+        <div>
+          <label className="text-xs font-semibold text-muted-foreground mb-1 block">نمط الفحص (اختياري)</label>
+          <input value={scanMode} onChange={e=>setScanMode(e.target.value)} disabled={running} placeholder="lightweight · deep" dir="ltr"
+            className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm font-mono focus:border-orange-500/60 outline-none disabled:opacity-50"/>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 pt-1">
+        {!running?
+          <Button onClick={startScan} disabled={!ready} className="gap-2 bg-gradient-to-r from-orange-600 to-red-600 hover:from-orange-500 hover:to-red-500">
+            <Bug className="w-4 h-4"/>ابدأ فحص Strix
+          </Button>
+          :<Button onClick={stopScan} variant="destructive" className="gap-2"><X className="w-4 h-4"/>إيقاف</Button>}
+        {status!=="idle"&&<span className={`text-xs px-2.5 py-1 rounded-full border ${running?"bg-sky-500/15 text-sky-300 border-sky-500/30":status==="done"?"bg-emerald-500/15 text-emerald-300 border-emerald-500/30":status==="failed"?"bg-red-500/15 text-red-300 border-red-500/30":"bg-muted/30 text-muted-foreground border-border/50"}`}>
+          {running&&<Loader2 className="w-3 h-3 animate-spin inline ml-1"/>}
+          {running?"قيد التنفيذ":status==="done"?"اكتمل":status==="failed"?"فشل":status==="stopped"?"متوقف":status}
+        </span>}
+        {!ready&&online&&<span className="text-[11px] text-amber-300">شغّل Docker أولاً</span>}
+      </div>
+    </div>
+
+    {/* Live terminal */}
+    {logs.length>0&&<div className="rounded-xl border border-border/50 overflow-hidden">
+      <div className="flex items-center gap-2 px-3 py-2 bg-black/40 border-b border-border/50 text-xs font-semibold"><Terminal className="w-3.5 h-3.5 text-orange-400"/>السجل الحي</div>
+      <div ref={logRef} className="max-h-72 overflow-y-auto bg-black/60 p-3 font-mono text-[11px] leading-relaxed text-emerald-200/90 space-y-0.5" dir="ltr">
+        {logs.map((l,i)=><div key={i} className="whitespace-pre-wrap break-all">{l}</div>)}
+      </div>
+    </div>}
+
+    {/* Findings */}
+    {findings.length>0&&<div className="rounded-xl border border-border/50 overflow-hidden">
+      <div className="flex items-center gap-2 px-3 py-2 bg-muted/20 border-b border-border/50 text-xs font-semibold"><Shield className="w-3.5 h-3.5 text-red-400"/>الثغرات المكتشفة ({findings.length})</div>
+      <div className="divide-y divide-border/30">
+        {findings.map((f,i)=><div key={i} className="p-3 space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className={`text-[10px] px-2 py-0.5 rounded-full border ${sevColor(f.severity)}`}>{f.severity||"info"}</span>
+            <span className="text-sm font-semibold">{f.title||f.name||"ثغرة"}</span>
+          </div>
+          {(f.description||f.detail)&&<div className="text-xs text-muted-foreground whitespace-pre-wrap">{f.description||f.detail}</div>}
+        </div>)}
+      </div>
+    </div>}
+
+    {status==="done"&&findings.length===0&&<div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-200 flex items-center gap-2"><CheckCircle2 className="w-4 h-4"/>اكتمل الفحص — لم تُكتشف ثغرات مُتحقَّق منها.</div>}
+
+    <div className="text-center text-[10px] text-muted-foreground border-t border-border/30 pt-3 mt-auto">⚠️ للاستخدام الأخلاقي المرخّص فقط — اختبار الاختراق ضمن بيئة لديك إذن صريح لاختبارها</div>
+  </div>);
 }

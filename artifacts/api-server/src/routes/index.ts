@@ -9,6 +9,7 @@ import telegramRouter from "./telegram";
 import extractArchiveRouter from "./extract-archive";
 import agentRouter from "./agent";
 import pentestRouter from "./pentest";
+import { strixPublicRouter, strixUserRouter } from "../hayo/strix-proxy";
 import { requireAuth, requireFeature, requireAdmin } from "../middlewares/requireAuth";
 
 const router: IRouter = Router();
@@ -21,6 +22,9 @@ router.use(chatStreamRouter);
 router.use(telegramRouter);
 // Dynamic-agent ingestion: authenticated by a pairing token in the path, not a cookie.
 router.use(pentestRouter);
+// Strix engine self-registration (/api/strix/register): the owner's local engine
+// posts its current Cloudflare-tunnel URL here, authed by the shared engine token.
+router.use(strixPublicRouter);
 
 // ── Authenticated feature routes ─────────────────────────────────
 // These power expensive tools (LLM calls, decompilation, builds) and must not
@@ -32,6 +36,8 @@ router.use(requireAuth, promptFactoryRouter);
 router.use(requireAuth, extractArchiveRouter);
 // reverse engineering: higher-tier feature → gated by plan flag.
 router.use("/reverse", requireAuth, requireFeature("canUseReverse"), reverseRouter);
+// Strix pentest proxy (/api/strix/*): same tier gate as reverse engineering.
+router.use(requireAuth, requireFeature("canUseReverse"), strixUserRouter);
 // Executive self-modifying agent (/api/agent/*): writes the platform's own
 // source and runs shell commands — OWNER ONLY, never a subscriber feature.
 // (The user-facing code agent uses the trpc `agent.*` router, not these routes.)
