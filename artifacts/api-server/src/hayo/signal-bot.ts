@@ -123,6 +123,58 @@ function atr(b: Bar[], n = 14): number {
   return s / n;
 }
 
+// ── Fusion engines (measured 2026-12 on Yahoo M1/M5, 23 pairs, train 60% / holdout 40%,
+//    cross-checked on the owner's XM .hst M1). Short binary expiries MEAN-REVERT: every
+//    "momentum confirmation" (fast-EMA crosses, trend power) lost as continuation (47-49%)
+//    and won as reversal (51-53%). Polarities below are the TRAIN-chosen ones; the holdout
+//    numbers are what the UI and the AI are told. None reaches 54.05% (85% payout) alone.
+const emaSeries = (c: number[], n: number): number[] => { const out = new Array(c.length); const k = 2 / (n + 1); out[0] = c[0]; for (let i = 1; i < c.length; i++) out[i] = c[i] * k + out[i - 1] * (1 - k); return out; };
+/** Wilder RSI series, identical to the research script (au/ad start at 0). */
+function rsiLastW(c: number[], n: number): number {
+  let au = 0, ad = 0;
+  for (let i = 1; i < c.length; i++) { const d = c[i] - c[i - 1]; au = (au * (n - 1) + Math.max(d, 0)) / n; ad = (ad * (n - 1) + Math.max(-d, 0)) / n; }
+  return 100 - 100 / (1 + au / (ad === 0 ? 1e-12 : ad));
+}
+export interface FusionVote { key: string; label: string; vote: -1 | 0 | 1; detail: string; measured: string }
+export function fusionEngines(b: Bar[]): { votes: FusionVote[]; score: number } {
+  const n = b.length; const votes: FusionVote[] = [];
+  const last = b[n - 1];
+  const flat = !last || last.h === last.l || n < 60;
+  const c = b.map(x => x.c);
+  // E1 fast EMA ribbon 3/5/8/13/21 becomes fully ordered on THIS candle -> fade it
+  const E = [3, 5, 8, 13, 21].map(k => emaSeries(c, k));
+  const ord = (i: number, up: boolean) => E.every((e, j) => j === 4 || (up ? e[i] > E[j + 1][i] : e[i] < E[j + 1][i]));
+  let e1 = 0; if (!flat) { if (ord(n - 1, true) && !ord(n - 2, true)) e1 = 1; else if (ord(n - 1, false) && !ord(n - 2, false)) e1 = -1; }
+  votes.push({ key: "f_ribbon", label: "اندماج المتوسطات 3/5/8/13/21", vote: (-e1) as -1 | 0 | 1,
+    detail: e1 > 0 ? "اكتمل ترتيب صاعد الآن ← ارتداد هابط" : e1 < 0 ? "اكتمل ترتيب هابط الآن ← ارتداد صاعد" : "لا ترتيب جديد", measured: "ارتداد ≈51.4–52.4%" });
+  // E1b >= 3 fast-EMA pair crosses on the same candle -> fade
+  const pairs = [[0, 1], [0, 2], [1, 2], [1, 3], [2, 3], [2, 4], [3, 4]];
+  let cu = 0, cd = 0;
+  for (const [a, z] of pairs) { const d0 = E[a][n - 2] - E[z][n - 2], d1 = E[a][n - 1] - E[z][n - 1]; if (d0 <= 0 && d1 > 0) cu++; if (d0 >= 0 && d1 < 0) cd++; }
+  const e1b = flat ? 0 : cu >= 3 ? 1 : cd >= 3 ? -1 : 0;
+  votes.push({ key: "f_cross", label: "تقاطعات متزامنة لمتوسطات سريعة", vote: (-e1b) as -1 | 0 | 1,
+    detail: e1b ? `${e1b > 0 ? cu : cd} تقاطعات ${e1b > 0 ? "صاعدة" : "هابطة"} على نفس الشمعة ← ارتداد` : `تقاطعات: ${cu} صاعد / ${cd} هابط`, measured: "ارتداد ≈51.2–51.8%" });
+  // E2 RSI 2/3/5/7 all extreme -> reversal
+  const r = [2, 3, 5, 7].map(k => rsiLastW(c, k));
+  const e2 = flat ? 0 : r[0] < 5 && r[1] < 10 && r[2] < 20 && r[3] < 25 ? 1 : r[0] > 95 && r[1] > 90 && r[2] > 80 && r[3] > 75 ? -1 : 0;
+  votes.push({ key: "f_rsi", label: "اندماج RSI 2/3/5/7", vote: e2 as -1 | 0 | 1,
+    detail: `${r.map(x => x.toFixed(0)).join(" / ")}${e2 > 0 ? " ← تشبع بيعي جماعي" : e2 < 0 ? " ← تشبع شرائي جماعي" : ""}`, measured: "≈51.4–55.2%" });
+  // E4b trend power: signed body / ATR(EMA14 of TR) over 10 candles > 4 -> fade the push
+  const tr = b.map((x, i) => i === 0 ? x.h - x.l : Math.max(x.h - x.l, Math.abs(x.h - b[i - 1].c), Math.abs(x.l - b[i - 1].c)));
+  const A = emaSeries(tr, 14);
+  let tp = 0; for (let i = Math.max(0, n - 10); i < n; i++) tp += A[i] > 0 ? (b[i].c - b[i].o) / A[i] : 0;
+  const e4 = flat ? 0 : tp > 4 ? 1 : tp < -4 ? -1 : 0;
+  votes.push({ key: "f_power", label: "قوة ضغط الاتجاه (10 شموع)", vote: (-e4) as -1 | 0 | 1,
+    detail: `${tp >= 0 ? "+" : ""}${tp.toFixed(1)} ATR${e4 ? " ← دفع مفرط، ارتداد" : ""}`, measured: "ارتداد ≈52.4–53.5%" });
+  // Info only (measured no edge either way): Stochastic 5/8/14 fusion
+  const st = (k: number) => { const s = b.slice(-k); const hh = Math.max(...s.map(x => x.h)), ll = Math.min(...s.map(x => x.l)); return hh === ll ? 50 : (100 * (last.c - ll)) / (hh - ll); };
+  const ks = [5, 8, 14].map(st);
+  votes.push({ key: "f_stoch", label: "اندماج ستوكاستيك 5/8/14", vote: 0,
+    detail: `${ks.map(x => x.toFixed(0)).join(" / ")} (معلومة — قيس بلا أفضلية)`, measured: "≈49–51%" });
+  const score = votes.reduce((a, v) => a + v.vote, 0);
+  return { votes, score };
+}
+
 function sessionNow(d = new Date()): { name: string; liquid: boolean } {
   const h = d.getUTCHours();
   const london = h >= 7 && h < 16, ny = h >= 12 && h < 21, tokyo = h >= 0 && h < 9, sydney = h >= 21 || h < 6;
@@ -233,7 +285,7 @@ async function settle(t: BotTrade): Promise<BotTrade> {
 export interface BotAnalysis {
   trade: BotTrade; pairLabel: string; frameLabel: string; decimals: number; price: number;
   levels: { price: number; side: "support" | "resistance"; tf: string; tier: string }[];
-  spark: number[]; breakevenWr: number; aiUsed: boolean;
+  spark: number[]; breakevenWr: number; aiUsed: boolean; fusionScore: number;
 }
 
 export async function analyzeSignal(userId: number, pair: string, frame: BotFrame, durationBy: "frame" | "ai"): Promise<BotAnalysis> {
@@ -334,22 +386,37 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   // deterministic fallback score (also shown to the AI)
   const W: Record<string, number> = { trend: 1, level: 1, move: 0.5, momentum: 1, session: 0, ema: 1, atLevel: 1.5, rsi: 1 };
   const score = R.reduce((a, x) => a + W[x.key] * x.lean, 0);
-  let direction: "HIGHER" | "LOWER" = score > 0 ? "HIGHER" : score < 0 ? "LOWER" : (bars[bars.length - 1].c >= bars[bars.length - 1].o ? "HIGHER" : "LOWER");
-  let candles = 1, confidence = Math.min(90, 50 + Math.round(Math.abs(score) * 6)), reason = "قرار فني من مجموع القراءات (لم يتوفر رد الذكاء الاصطناعي)", provider = "technical", aiUsed = false;
+  // Measured fusion decides first (reversal engines); the context score only breaks a 0-0 tie.
+  const fusion = fusionEngines(bars);
+  const strength = Math.abs(fusion.score);
+  const fusionDir = fusion.score > 0 ? "HIGHER" : fusion.score < 0 ? "LOWER" : null;
+  const lastBar = bars[bars.length - 1];
+  let direction: "HIGHER" | "LOWER" = fusionDir ?? (score > 0 ? "HIGHER" : score < 0 ? "LOWER" : (lastBar.c >= lastBar.o ? "LOWER" : "HIGHER"));
+  const measuredTxt = strength >= 2 ? "تلاقي قوي — مقاس ≈51–53%" : strength === 1 ? "تلاقي ضعيف — مقاس ≈51%" : "لا تلاقي — ≈50%";
+  let candles = 1, confidence = strength >= 2 ? 62 : strength === 1 ? 56 : 51, reason = `قرار فني: ${fusionDir ? `محركات الاندماج ${fusion.score > 0 ? "+" : ""}${fusion.score}` : "لا تلاقي — مجموع القراءات"} (لم يتوفر رد الذكاء الاصطناعي)`, provider = "technical", aiUsed = false;
+  for (const v of fusion.votes) R.push({ key: v.key, label: v.label, value: v.detail, lean: v.vote });
+  R.push({ key: "f_score", label: "قوة الاندماج", value: `${fusion.score > 0 ? "+" : ""}${fusion.score} من 4 — ${measuredTxt}`, lean: (Math.sign(fusion.score) as -1 | 0 | 1) });
 
   // Claude decides (always a direction)
   try {
     const sys = `You are a binary-options analyst for LIVE forex pairs (not OTC). You receive 8 readings, recent closed candles of the trading frame, statistical support/resistance levels and the live price.
 Decide the direction of price at expiry: HIGHER or LOWER. You MUST choose one — "wait" is not allowed.
 ${durationBy === "ai" ? `Also choose the expiry in candles of the frame (integer 1-7): short when price sits at a level and is reacting, longer when the higher trend and momentum agree.` : `The expiry is fixed at 1 candle of the frame.`}
-Rules: do not call LOWER right above a nearby support or HIGHER right under a nearby resistance unless momentum clearly breaks it; weigh the higher-timeframe trend; extreme oscillator values favour a short reversal.
+MEASURED FACTS (real data, 23 pairs, out-of-sample) — weigh them above textbook rules:
+- At 1-5 candle expiries on M1/M5 price MEAN-REVERTS. Following momentum (fresh fast-EMA alignment, simultaneous EMA crosses, a strong 10-candle push) LOST: 47-49% win rate. Fading it won 51-53%.
+- The "fusion score" below already applies that: each engine votes for the REVERSAL. Score +2..+4 / -2..-4 (strong) won about 51-53% out of sample; 0 is a coin flip.
+- Higher-timeframe trend, EMA50/200 and "price at level" showed no measurable edge at these expiries; use them only as context.
+- Break-even at the broker's 85% payout is 54.05%; nothing here reaches it alone, so do not invent certainty.
+Default to the fusion direction when |score| >= 2; deviate only with a concrete reason visible in the candles.
 Reply with JSON only: {"direction":"HIGHER"|"LOWER","candles":1-7,"confidence":50-95,"reason":"one or two short sentences in Arabic"}`;
     const lastBars = bars.slice(-20).map(b => `${b.o.toFixed(dec)} ${b.h.toFixed(dec)} ${b.l.toFixed(dec)} ${b.c.toFixed(dec)}`).join("\n");
     const lv = (mr?.levels ?? []).map(l => `${l.side} ${l.tf} ${l.price.toFixed(dec)} tier ${l.tier} (${((l.price - px) / pip).toFixed(1)} pips)`).join("\n") || "none near";
     const msg = `Pair ${symbol} live · frame ${frame} · live price ${px.toFixed(dec)} · pip ${pip}
 Readings:
 ${R.map(x => `- ${x.label}: ${x.value} (lean ${x.lean})`).join("\n")}
-Technical score (sum of weighted leans, + = higher): ${score.toFixed(1)}
+Context score (textbook leans, + = higher; measured ~50%): ${score.toFixed(1)}
+FUSION SCORE (measured reversal engines, + = higher): ${fusion.score} of 4
+${fusion.votes.map(v => `- ${v.key}: vote ${v.vote} — ${v.detail}`).join("\n")}
 Levels:
 ${lv}
 Last 20 closed ${frame} candles (O H L C, oldest first):
@@ -369,7 +436,8 @@ ${lastBars}`;
       }
     }
   } catch (e: any) { console.warn("[SignalBot] AI:", e?.message?.slice(0, 100)); }
-  if (durationBy === "ai" && !aiUsed) candles = Math.abs(score) >= 3 ? 3 : 1;
+  // measured: the strong fusion held slightly better over 3 candles than over 1
+  if (durationBy === "ai" && !aiUsed) candles = strength >= 2 ? 3 : 1;
 
   // entry = the live tick NOW (after the analysis), expiry = entry + N candles of the frame
   const entryTick = liveTick(symbol, 5_000);
@@ -393,7 +461,7 @@ ${lastBars}`;
   return {
     trade, pairLabel: symbol, frameLabel: frame, decimals: dec, price: entry,
     levels: (mr?.levels ?? []).map(l => ({ price: l.price, side: l.side, tf: l.tf, tier: l.tier })),
-    spark: closes.slice(-40), breakevenWr: BREAKEVEN_WR, aiUsed,
+    spark: closes.slice(-40), breakevenWr: BREAKEVEN_WR, aiUsed, fusionScore: fusion.score,
   };
 }
 
@@ -408,7 +476,16 @@ export interface BotStats {
   trades: number; wins: number; losses: number; ties: number; voids: number; open: number;
   winRate: number | null; maxLossStreak: number; currentLossStreak: number; breakevenWr: number; payout: number;
   byFrame: { frame: string; trades: number; wins: number; winRate: number | null }[];
+  byStrength: { label: string; trades: number; wins: number; winRate: number | null }[];
   recent: BotTrade[];
+}
+
+/** |fusion score| journaled with the trade (null for trades made before the fusion engines). */
+function fusionStrength(t: BotTrade): number | null {
+  const r = t.readings.find(x => x.key === "f_score");
+  if (!r) return null;
+  const v = parseInt(r.value, 10);
+  return isFinite(v) ? Math.abs(v) : null;
 }
 
 /** Today's (UTC) journal + all-time summary for the user. */
@@ -427,6 +504,11 @@ export async function signalStats(userId: number, scope: "today" | "all"): Promi
     winRate: wins + losses ? wins / (wins + losses) : null, maxLossStreak: maxRun, currentLossStreak: run,
     breakevenWr: BREAKEVEN_WR, payout: PAYOUT,
     byFrame: frames.map(f => { const x = list.filter(t => t.frame === f); const w = x.filter(t => t.status === "win").length, l = x.filter(t => t.status === "loss").length; return { frame: f, trades: x.length, wins: w, winRate: w + l ? w / (w + l) : null }; }),
+    byStrength: ([["قوي (2–4)", 2, 4], ["ضعيف (1)", 1, 1], ["بلا تلاقي (0)", 0, 0]] as const).map(([label, lo, hi]) => {
+      const x = list.filter(t => { const s = fusionStrength(t); return s !== null && s >= lo && s <= hi; });
+      const w = x.filter(t => t.status === "win").length, l = x.filter(t => t.status === "loss").length;
+      return { label, trades: x.length, wins: w, winRate: w + l ? w / (w + l) : null };
+    }),
     recent: list.slice(-30).reverse(),
   };
 }

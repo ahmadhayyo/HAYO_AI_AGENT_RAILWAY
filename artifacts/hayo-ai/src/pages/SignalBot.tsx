@@ -195,6 +195,32 @@ function SignalTab() {
         </div>
       )}
 
+      {/* measured fusion engines — the core of the decision */}
+      {trade && showResult && trade.readings.some(x => x.key.startsWith("f_")) && (() => {
+        const fs = trade.readings.find(x => x.key === "f_score");
+        const sc = fs ? parseInt(fs.value, 10) || 0 : 0;
+        return (
+          <div className="rounded-2xl border border-violet-400/30 bg-violet-500/[0.06] p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[13px] font-bold">محركات الاندماج (مقاسة)</span>
+              <span className={`text-[12px] font-black px-2 py-0.5 rounded-lg ${Math.abs(sc) >= 2 ? "bg-violet-500 text-black" : "bg-white/10 text-white/70"}`}>
+                {sc > 0 ? "+" : ""}{sc} / 4 {sc > 0 ? "↑" : sc < 0 ? "↓" : ""}
+              </span>
+            </div>
+            {trade.readings.filter(x => x.key.startsWith("f_") && x.key !== "f_score").map(x => (
+              <div key={x.key} className="flex items-start gap-2 text-[12px]">
+                <span className={`mt-0.5 w-5 text-center font-black ${x.lean > 0 ? "text-emerald-300" : x.lean < 0 ? "text-red-300" : "text-white/30"}`}>{x.lean > 0 ? "↑" : x.lean < 0 ? "↓" : "·"}</span>
+                <div className="flex-1">
+                  <div className="text-white/85">{x.label}</div>
+                  <div className="text-white/50">{x.value}</div>
+                </div>
+              </div>
+            ))}
+            {fs && <div className="text-[11px] text-violet-200/80 border-t border-white/5 pt-2">{fs.value}</div>}
+          </div>
+        );
+      })()}
+
       <button onClick={run} disabled={busy || !!closed}
         className="w-full h-14 rounded-2xl bg-orange-500 text-black text-lg font-black disabled:opacity-50 flex items-center justify-center gap-2 active:scale-[0.99]">
         {busy ? <><Loader2 className="w-5 h-5 animate-spin" />Claude يحلل…</> : trade ? <><RefreshCw className="w-5 h-5" />إشارة جديدة</> : <><Sparkles className="w-5 h-5" />حلّل الآن</>}
@@ -246,6 +272,20 @@ function TodayTab() {
           </div>
           {s.trades > 0 && s.trades < 100 && (
             <p className="text-[11px] text-amber-200/80 leading-relaxed">العيّنة صغيرة ({s.trades} صفقة): أي نسبة دون ~100 إشارة مسجّلة لا تكفي للحكم على البوت.</p>
+          )}
+          {(s.byStrength ?? []).some((x: any) => x.trades > 0) && (
+            <div className="rounded-2xl border border-violet-400/20 bg-violet-500/[0.05] p-3">
+              <div className="text-[12px] text-white/60 mb-2">حسب قوة الاندماج — هل الإشارات القوية أدق فعلاً؟</div>
+              <div className="grid grid-cols-3 gap-2 text-center">
+                {s.byStrength.map((x: any) => (
+                  <div key={x.label} className="rounded-lg bg-black/30 p-2">
+                    <div className="text-[10px] text-white/50">{x.label}</div>
+                    <div className={`font-bold ${x.winRate == null ? "" : x.winRate >= be ? "text-emerald-300" : "text-red-300"}`}>{x.winRate == null ? "—" : `${(x.winRate * 100).toFixed(1)}%`}</div>
+                    <div className="text-[10px] text-white/40">{x.trades} صفقة</div>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
           {s.byFrame.length > 0 && (
             <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-3">
