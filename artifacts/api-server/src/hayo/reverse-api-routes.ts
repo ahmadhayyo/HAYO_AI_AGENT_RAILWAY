@@ -216,6 +216,18 @@ router.post("/intelligence-report", async (req: Request, res: Response) => {
   } catch (e) { err(res, e); }
 });
 
+// ── POST /api/reverse/export-bundle ──────────────────────────
+// Returns a size-capped bundle of the session's decompiled source for an
+// external code-review pass (shipped to the local Strix engine).
+router.post("/export-bundle", async (req: Request, res: Response) => {
+  try {
+    const { sessionId, maxFiles, maxBytes } = req.body as { sessionId: string; maxFiles?: number; maxBytes?: number };
+    if (!sessionId) { res.status(400).json({ error: "sessionId مطلوب" }); return; }
+    const { exportSessionBundle } = await getService();
+    res.json({ success: true, ...exportSessionBundle(sessionId, maxFiles, maxBytes) });
+  } catch (e) { err(res, e); }
+});
+
 // ── POST /api/reverse/regex-search ───────────────────────────
 router.post("/regex-search", async (req: Request, res: Response) => {
   try {

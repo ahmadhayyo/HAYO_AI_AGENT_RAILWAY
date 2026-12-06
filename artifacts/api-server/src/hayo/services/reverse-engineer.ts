@@ -914,6 +914,32 @@ export async function decompileFileForEdit(buffer: Buffer, fileName: string): Pr
   }
 }
 
+// Export a size-capped bundle of the session's decompiled TEXT source, for an
+// external code-review pass (e.g. shipping it to the local Strix pentest engine).
+export function exportSessionBundle(
+  sessionId: string,
+  maxFiles = 400,
+  maxBytes = 6_000_000,
+): { files: { path: string; contentB64: string }[]; truncated: boolean; totalBytes: number; fileCount: number } {
+  const s = editSessions.get(sessionId);
+  if (!s || !fs.existsSync(s.decompDir)) return { files: [], truncated: false, totalBytes: 0, fileCount: 0 };
+  const TEXT = /\.(java|kt|smali|xml|json|js|ts|jsx|tsx|html|txt|gradle|properties|cfg|conf|ini|yml|yaml|md|py|c|cc|cpp|h|hpp|cs|swift|m|mm|php|rb|go|rs|sql|sh|env|pem|cer|plist)$/i;
+  const all = readDirRecursive(s.decompDir).filter((f) => TEXT.test(f)).sort();
+  const out: { path: string; contentB64: string }[] = [];
+  let total = 0, truncated = false;
+  for (const abs of all) {
+    if (out.length >= maxFiles) { truncated = true; break; }
+    let buf: Buffer;
+    try { buf = fs.readFileSync(abs); } catch { continue; }
+    if (buf.length > 512_000) { buf = buf.subarray(0, 512_000); truncated = true; }
+    if (total + buf.length > maxBytes) { truncated = true; break; }
+    total += buf.length;
+    const rel = path.relative(s.decompDir, abs).split(path.sep).join("/");
+    out.push({ path: rel, contentB64: buf.toString("base64") });
+  }
+  return { files: out, truncated, totalBytes: total, fileCount: out.length };
+}
+
 // ═══════════════════════════════════════════════════════════════
 // SESSION OPERATIONS
 // ═══════════════════════════════════════════════════════════════

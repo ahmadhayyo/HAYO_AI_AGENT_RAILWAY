@@ -35,7 +35,7 @@ interface DecompileResult { success:boolean; fileType:string; totalFiles:number;
 interface EditSession { sessionId:string; structure:FileTreeNode[]; fileCount:number; apkToolAvailable:boolean; usedApkTool:boolean; fileType?:string; }
 interface IntelReport { ssl:string[]; root:string[]; crypto:string[]; secrets:string[]; urls:string[]; summary:string; }
 // Payload passed from other reverse-engineering tabs into the Strix pentest tab.
-type StrixPrefill={ target?:string; targetType?:"url"|"domain"|"ip"|"path"|"apispec"; instruction?:string; files?:{name:string;dataB64:string;size:number}[]; };
+type StrixPrefill={ target?:string; targetType?:"url"|"domain"|"ip"|"path"|"apispec"; instruction?:string; files?:{name:string;dataB64:string;size:number}[]; sourceFiles?:{path:string;contentB64:string}[]; };
 function b64utf8(s:string){ try{ return btoa(unescape(encodeURIComponent(s))); }catch{ return btoa(s); } }
 interface SmartModifyResult { modifications:Array<{filePath:string;explanation:string;originalSnippet:string;modifiedSnippet:string}>; summary:string; filesModified:number; }
 
@@ -542,6 +542,23 @@ export default function ReverseEngineer(){
     ].filter(Boolean).join("\n");
     if(!origin&&!urls.length){ toast.error("لا توجد روابط مكتشفة بعد — شغّل فحص الاستخبارات أولاً"); return; }
     sendToStrix({ target:origin||urls[0]||"", targetType:"url", instruction:instr, files });
+  }
+  const[srcExporting,setSrcExporting]=useState(false);
+  async function sendSourceToStrix(){
+    if(!iSess){ toast.error("فكّك ملفاً أولاً"); return; }
+    setSrcExporting(true);
+    try{
+      const r=await fetch("/api/reverse/export-bundle",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId:iSess})});
+      const d=await r.json();
+      if(!r.ok||!d.files?.length){ toast.error(d.error||"تعذّر تصدير كود الجلسة"); return; }
+      const instr=[
+        "Source-code security review of a decompiled application from the HAYO platform.",
+        `The decompiled source tree (${d.fileCount} files${d.truncated?", truncated":""}) is in the workspace.`,
+        "Review for hardcoded secrets, insecure crypto, injection sinks, auth/authorization flaws, SSRF, and unsafe data handling. Reference exact file paths.",
+      ].join("\n");
+      sendToStrix({ target:"مراجعة الكود المصدري", targetType:"path", instruction:instr, sourceFiles:d.files });
+    }catch(e:any){ toast.error(e?.message||"فشل الاتصال"); }
+    finally{ setSrcExporting(false); }
   }
 
   // ══ TAB 1: ANALYZE ══
@@ -1867,15 +1884,17 @@ export default function ReverseEngineer(){
             {([["ssl","SSL/TLS",Lock,"text-red-400 bg-red-500/10 border-red-500/30"],["root","Root",Terminal,"text-orange-400 bg-orange-500/10 border-orange-500/30"],["crypto","Crypto",Key,"text-yellow-400 bg-yellow-500/10 border-yellow-500/30"],["secrets","Secrets",Fingerprint,"text-purple-400 bg-purple-500/10 border-purple-500/30"],["urls","URLs",Globe,"text-blue-400 bg-blue-500/10 border-blue-500/30"]] as const).map(([k,l,Ic,cls])=><button key={k} onClick={()=>{setIrCat(k);doRegex("",k);}} className={`p-3 rounded-xl border transition-all hover:scale-105 ${cls}`}><Ic className="w-5 h-5 mx-auto mb-1"/><div className="text-2xl font-bold">{intel[k as keyof IntelReport]?.length||0}</div><div className="text-xs font-medium">{l}</div></button>)}
           </div>}
           {/* Bridge: continue testing the discovered attack surface with Strix */}
-          {((intel?.urls?.length||0)>0||((advScan?.net?.endpoints as string[])?.length||0)>0||(intel?.secrets?.length||0)>0)&&
-            <div className="bg-card/70 backdrop-blur-sm border border-orange-500/30 rounded-xl p-3 flex items-center gap-3 flex-wrap">
-              <div className="p-1.5 rounded-lg bg-orange-500/15 border border-orange-500/30"><Bug className="w-4 h-4 text-orange-400"/></div>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold">تابع الاختبار بـ Strix</div>
-                <div className="text-[11px] text-muted-foreground">يرسل النهايات والروابط والأسرار المكتشفة إلى محرّك Strix لفحص اختراق معمّق</div>
-              </div>
-              <Button onClick={sendIntelToStrix} size="sm" className="mr-auto gap-2 bg-gradient-to-r from-orange-600 to-red-600 hover:from-orange-500 hover:to-red-500"><Bug className="w-4 h-4"/>فحص بـ Strix</Button>
-            </div>}
+          {iSess&&<div className="bg-card/70 backdrop-blur-sm border border-orange-500/30 rounded-xl p-3 flex items-center gap-3 flex-wrap">
+            <div className="p-1.5 rounded-lg bg-orange-500/15 border border-orange-500/30"><Bug className="w-4 h-4 text-orange-400"/></div>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold">تابع الاختبار بـ Strix</div>
+              <div className="text-[11px] text-muted-foreground">يرسل سطح الهجوم المكتشف أو الكود المصدري إلى محرّك Strix لفحص اختراق معمّق</div>
+            </div>
+            <div className="mr-auto flex items-center gap-2 flex-wrap">
+              <Button onClick={sendIntelToStrix} disabled={!((intel?.urls?.length||0)>0||((advScan?.net?.endpoints as string[])?.length||0)>0)} size="sm" className="gap-2 bg-gradient-to-r from-orange-600 to-red-600 hover:from-orange-500 hover:to-red-500"><Globe className="w-4 h-4"/>فحص النهايات</Button>
+              <Button onClick={sendSourceToStrix} disabled={srcExporting} size="sm" variant="outline" className="gap-2 border-orange-500/40 text-orange-200">{srcExporting?<Loader2 className="w-4 h-4 animate-spin"/>:<FileCode2 className="w-4 h-4"/>}مراجعة الكود</Button>
+            </div>
+          </div>}
           {/* Advanced scan — malware / obfuscation / network endpoints / permission risk */}
           <div className="bg-card/70 backdrop-blur-sm border border-orange-500/20 rounded-xl p-3 space-y-3">
             <div className="flex items-center gap-2">
@@ -4592,6 +4611,7 @@ function StrixPanel({prefill,onConsumePrefill}:{prefill?:StrixPrefill|null;onCon
   const [model,setModel]=useState("openai/gemini/gemini-3.8-flash");
   const [scanMode,setScanMode]=useState("");
   const [files,setFiles]=useState<{name:string;dataB64:string;size:number}[]>([]);
+  const [srcFiles,setSrcFiles]=useState<{path:string;contentB64:string}[]>([]);
   const [scanId,setScanId]=useState<string|null>(null);
   const [status,setStatus]=useState<string>("idle");   // idle|running|done|failed|stopped
   const [logs,setLogs]=useState<string[]>([]);
@@ -4622,6 +4642,7 @@ function StrixPanel({prefill,onConsumePrefill}:{prefill?:StrixPrefill|null;onCon
     if(prefill.targetType) setTargetType(prefill.targetType);
     if(prefill.instruction!==undefined) setInstruction(prefill.instruction);
     if(prefill.files) setFiles(prefill.files);
+    setSrcFiles(prefill.sourceFiles||[]);
     onConsumePrefill?.();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[prefill]);
@@ -4656,6 +4677,7 @@ function StrixPanel({prefill,onConsumePrefill}:{prefill?:StrixPrefill|null;onCon
       if(instruction.trim()) body.instruction=instruction.trim();
       if(scanMode.trim()) body.scanMode=scanMode.trim();
       if(files.length) body.workspaceFiles=files.map(f=>({name:f.name,dataB64:f.dataB64}));
+      if(srcFiles.length) body.sourceFiles=srcFiles;
       const r=await fetch("/api/strix/scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const d=await r.json();
       if(!r.ok){ setStatus("failed"); toast.error(d.error||"فشل بدء الفحص"); setLogs([`[ERROR] ${d.error||r.status}`]); return; }
@@ -4749,6 +4771,11 @@ function StrixPanel({prefill,onConsumePrefill}:{prefill?:StrixPrefill|null;onCon
           className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm font-mono focus:border-orange-500/60 outline-none disabled:opacity-50"/>
         <div className="text-[10px] text-muted-foreground mt-1">{TT.hint}</div>
       </div>
+      {srcFiles.length>0&&<div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-orange-500/10 border border-orange-500/30 text-xs">
+        <FileCode2 className="w-4 h-4 text-orange-300 shrink-0"/>
+        <span className="text-orange-200">حزمة كود مصدري جاهزة للمراجعة · {srcFiles.length} ملف</span>
+        <button type="button" disabled={running} onClick={()=>setSrcFiles([])} className="mr-auto hover:text-red-400 disabled:opacity-50"><X className="w-3.5 h-3.5"/></button>
+      </div>}
       <div>
         <label className="text-xs font-semibold text-muted-foreground mb-1 block">ملفات مساعدة (اختياري) — مواصفات API أو قائمة كلمات أو ملاحظات</label>
         <div className="flex items-center gap-2 flex-wrap">
