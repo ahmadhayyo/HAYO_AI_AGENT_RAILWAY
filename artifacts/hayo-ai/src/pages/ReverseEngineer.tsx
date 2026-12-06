@@ -35,7 +35,7 @@ interface DecompileResult { success:boolean; fileType:string; totalFiles:number;
 interface EditSession { sessionId:string; structure:FileTreeNode[]; fileCount:number; apkToolAvailable:boolean; usedApkTool:boolean; fileType?:string; }
 interface IntelReport { ssl:string[]; root:string[]; crypto:string[]; secrets:string[]; urls:string[]; summary:string; }
 // Payload passed from other reverse-engineering tabs into the Strix pentest tab.
-type StrixPrefill={ target?:string; targetType?:"url"|"domain"|"ip"|"path"|"apispec"; instruction?:string; files?:{name:string;dataB64:string;size:number}[]; sourceFiles?:{path:string;contentB64:string}[]; };
+type StrixPrefill={ target?:string; targetType?:"url"|"domain"|"ip"|"path"|"apispec"; instruction?:string; files?:{name:string;dataB64:string;size:number}[]; sourceFiles?:{path:string;contentB64:string}[]; autostart?:boolean; };
 function b64utf8(s:string){ try{ return btoa(unescape(encodeURIComponent(s))); }catch{ return btoa(s); } }
 // Unified findings aggregation across all reverse-engineering sections.
 type UFinding={source:string;severity:"critical"|"high"|"medium"|"low"|"info";title:string;detail:string};
@@ -575,6 +575,43 @@ export default function ReverseEngineer(){
       sendToStrix({ target:"مراجعة الكود المصدري", targetType:"path", instruction:instr, sourceFiles:d.files });
     }catch(e:any){ toast.error(e?.message||"فشل الاتصال"); }
     finally{ setSrcExporting(false); }
+  }
+  // Stage 4 — orchestrate the whole chain: (intel if needed) → pick dynamic surface
+  // or source → hand to Strix and auto-start.
+  const[fullAuto,setFullAuto]=useState(false);
+  async function runFullAuto(){
+    if(!iSess){ toast.error("فكّك ملفاً أولاً (قسم التحليل)"); return; }
+    setFullAuto(true);
+    try{
+      let it:IntelReport|null=intel;
+      if(!it){
+        const r=await fetch("/api/reverse/intelligence-report",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId:iSess})});
+        const d=await r.json(); if(r.ok){ it=d; setIntel(d); }
+      }
+      const urls=[...new Set([...((it?.urls)||[]),...((advScan?.net?.endpoints as string[])||[])])].filter((u:string)=>/^https?:\/\//i.test(u));
+      const secrets=((it?.secrets)||[]).filter(Boolean);
+      let origin=""; for(const u of urls){ try{ origin=new URL(u).origin; break; }catch{} }
+      if(origin||urls.length){
+        const endpointsTxt=urls.join("\n");
+        const files=endpointsTxt?[{name:"discovered-endpoints.txt",dataB64:b64utf8(endpointsTxt),size:endpointsTxt.length}]:undefined;
+        const instr=[
+          "Automated end-to-end test — target discovered by reverse-engineering an app on the HAYO platform.",
+          urls.length?"Discovered endpoints are listed in discovered-endpoints.txt in the workspace.":"",
+          secrets.length?`Candidate secrets/credentials (verify, do not assume live): ${secrets.slice(0,20).join(" | ")}`:"",
+          "Find authentication/authorization flaws, IDOR/BOLA, injection, and misconfigurations.",
+        ].filter(Boolean).join("\n");
+        sendToStrix({ target:origin||urls[0], targetType:"url", instruction:instr, files, autostart:true });
+        toast.success("فحص آلي: بدء فحص الواجهة الخلفية المكتشفة");
+      } else {
+        const r=await fetch("/api/reverse/export-bundle",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId:iSess})});
+        const d=await r.json();
+        if(!r.ok||!d.files?.length){ toast.error(d.error||"لا سطح هجوم ولا كود للتصدير"); return; }
+        const instr="Automated source-code security review of a decompiled app (no live backend discovered). Review the source tree in the workspace for hardcoded secrets, insecure crypto, injection sinks, and auth/authorization flaws.";
+        sendToStrix({ target:"مراجعة الكود المصدري", targetType:"path", instruction:instr, sourceFiles:d.files, autostart:true });
+        toast.success("فحص آلي: بدء مراجعة الكود المصدري");
+      }
+    }catch(e:any){ toast.error(e?.message||"فشل الفحص الآلي"); }
+    finally{ setFullAuto(false); }
   }
 
   // ══ TAB 1: ANALYZE ══
@@ -1934,6 +1971,7 @@ export default function ReverseEngineer(){
               <div className="text-[11px] text-muted-foreground">يرسل سطح الهجوم المكتشف أو الكود المصدري إلى محرّك Strix لفحص اختراق معمّق</div>
             </div>
             <div className="mr-auto flex items-center gap-2 flex-wrap">
+              <Button onClick={runFullAuto} disabled={fullAuto} size="sm" className="gap-2 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500">{fullAuto?<Loader2 className="w-4 h-4 animate-spin"/>:<Rocket className="w-4 h-4"/>}فحص آلي كامل</Button>
               <Button onClick={sendIntelToStrix} disabled={!((intel?.urls?.length||0)>0||((advScan?.net?.endpoints as string[])?.length||0)>0)} size="sm" className="gap-2 bg-gradient-to-r from-orange-600 to-red-600 hover:from-orange-500 hover:to-red-500"><Globe className="w-4 h-4"/>فحص النهايات</Button>
               <Button onClick={sendSourceToStrix} disabled={srcExporting} size="sm" variant="outline" className="gap-2 border-orange-500/40 text-orange-200">{srcExporting?<Loader2 className="w-4 h-4 animate-spin"/>:<FileCode2 className="w-4 h-4"/>}مراجعة الكود</Button>
             </div>
@@ -4688,6 +4726,7 @@ function StrixPanel({prefill,onConsumePrefill,onFindings}:{prefill?:StrixPrefill
   const [scanMode,setScanMode]=useState("");
   const [files,setFiles]=useState<{name:string;dataB64:string;size:number}[]>([]);
   const [srcFiles,setSrcFiles]=useState<{path:string;contentB64:string}[]>([]);
+  const [pendingAuto,setPendingAuto]=useState(false);
   const [scanId,setScanId]=useState<string|null>(null);
   const [status,setStatus]=useState<string>("idle");   // idle|running|done|failed|stopped
   const [logs,setLogs]=useState<string[]>([]);
@@ -4719,6 +4758,7 @@ function StrixPanel({prefill,onConsumePrefill,onFindings}:{prefill?:StrixPrefill
     if(prefill.instruction!==undefined) setInstruction(prefill.instruction);
     if(prefill.files) setFiles(prefill.files);
     setSrcFiles(prefill.sourceFiles||[]);
+    setPendingAuto(!!prefill.autostart);
     onConsumePrefill?.();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[prefill]);
@@ -4797,6 +4837,10 @@ function StrixPanel({prefill,onConsumePrefill,onFindings}:{prefill?:StrixPrefill
   const online=!!engine?.online;
   const ready=online&&health?.ok&&health?.docker;
   const running=status==="running";
+  // Stage 4 — auto-start a scan handed over with autostart from the orchestrator,
+  // once the engine is ready and the target is in place.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(()=>{ if(pendingAuto&&ready&&!running&&target.trim()){ setPendingAuto(false); startScan(); } },[pendingAuto,ready,running,target,srcFiles]);
 
   return(<div className="flex-1 flex flex-col gap-4 min-h-0 overflow-y-auto" dir="rtl">
     {/* Header + engine status */}
