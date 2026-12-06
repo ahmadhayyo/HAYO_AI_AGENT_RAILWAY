@@ -465,6 +465,56 @@ ${lastBars}`;
   };
 }
 
+// ── Opportunities scanner: the same fusion engines over every live pair ─────
+export interface ScanRow {
+  pair: string; label: string; score: number; direction: "HIGHER" | "LOWER" | null;
+  votes: { key: string; vote: number; detail: string }[]; price: number | null; decimals: number; barTime: number;
+}
+export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number }
+const scanCache = new Map<string, ScanResult>();
+
+/** Closed bars of a frame for one pair (seconds frames from live ticks). */
+async function frameBars(pair: string, frame: BotFrame): Promise<Bar[]> {
+  const symbol = BOT_PAIRS[pair]; const sec = BOT_FRAMES[frame];
+  if (sec < 60) return tickBars(symbol, sec, 150);
+  const interval = sec <= 180 ? "1min" : sec === 300 ? "5min" : "15min";
+  const base = await closedBars(symbol, interval, interval === "1min" ? 600 : 300);
+  return sec === 60 || sec === 300 || sec === 900 ? base : aggregate(base, sec, Math.floor(Date.now() / 1000));
+}
+
+/**
+ * Scan all live pairs on one frame. The result is cached until the frame's next
+ * candle closes (and at least 10 s), so many viewers do not multiply feed calls.
+ */
+export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
+  if (!BOT_FRAMES[frame]) throw new Error("فريم غير مدعوم");
+  if (!isFxMarketOpen()) throw new Error("السوق مغلق الآن — الماسح يعمل من الأحد 21:00 إلى الجمعة 21:00 UTC");
+  startLiveFeed();
+  const sec = BOT_FRAMES[frame], now = Date.now();
+  const hit = scanCache.get(frame);
+  if (hit && Math.floor(hit.at / (sec * 1000)) === Math.floor(now / (sec * 1000)) && now - hit.at < Math.max(10_000, sec * 1000)) return hit;
+  let errors = 0;
+  const rows = await Promise.all(Object.keys(BOT_PAIRS).map(async (pair): Promise<ScanRow | null> => {
+    try {
+      const bars = await frameBars(pair, frame);
+      if (bars.length < 60) { errors++; return null; }
+      const f = fusionEngines(bars);
+      const live = liveTick(BOT_PAIRS[pair]);
+      return {
+        pair, label: BOT_PAIRS[pair], score: f.score, direction: f.score > 0 ? "HIGHER" : f.score < 0 ? "LOWER" : null,
+        votes: f.votes.filter(v => v.key !== "f_stoch").map(v => ({ key: v.key, vote: v.vote, detail: v.detail })),
+        price: live?.price ?? bars[bars.length - 1].c, decimals: decimalsOf(pair), barTime: bars[bars.length - 1].t,
+      };
+    } catch { errors++; return null; }
+  }));
+  const out: ScanResult = {
+    frame, at: now, strongMin: 2, errors,
+    rows: rows.filter((r): r is ScanRow => !!r).sort((a, b) => Math.abs(b.score) - Math.abs(a.score) || a.pair.localeCompare(b.pair)),
+  };
+  scanCache.set(frame, out);
+  return out;
+}
+
 /** One trade (settled lazily if its timer was missed). */
 export async function getSignalTrade(userId: number, id: number): Promise<BotTrade | null> {
   const t = await getTrade(userId, id);

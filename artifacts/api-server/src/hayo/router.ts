@@ -16,7 +16,7 @@ import {
 import { technicalVerdict as unifiedVerdict, aiDecisionGates, type VerdictInput } from "./tech-verdict";
 import { aiConsensus, aiLevelsProblem, MIN_AI_ANSWERS, type AiConsensus } from "./ai-consensus";
 import { computeMarketReading, readingText, intervalSeconds, type MarketReading } from "./market-reading";
-import { analyzeSignal, getSignalTrade, signalStats, BOT_PAIRS, BOT_FRAMES, BREAKEVEN_WR as BOT_BREAKEVEN_WR, type BotFrame } from "./signal-bot";
+import { analyzeSignal, getSignalTrade, signalStats, scanOpportunities, BOT_PAIRS, BOT_FRAMES, BREAKEVEN_WR as BOT_BREAKEVEN_WR, type BotFrame } from "./signal-bot";
 import { decide, type TechDecision } from "./tech-decision";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "./pro-analysis";
 import { fxSpread } from "./fx-sim";
@@ -3478,6 +3478,12 @@ const root = document.getElementById('root');`;
     signalBotTrade: tradingProcedure
       .input(z.object({ id: z.number().int().positive() }))
       .query(async ({ ctx, input }) => getSignalTrade(ctx.user.id, input.id)),
+    signalBotScan: tradingProcedure
+      .input(z.object({ frame: z.enum(Object.keys(BOT_FRAMES) as [string, ...string[]]) }))
+      .query(async ({ input }) => {
+        try { return await scanOpportunities(input.frame as BotFrame); }
+        catch (e: any) { throw new TRPCError({ code: "BAD_REQUEST", message: e?.message || "تعذّر المسح" }); }
+      }),
     signalBotStats: tradingProcedure
       .input(z.object({ scope: z.enum(["today", "all"]).default("today") }))
       .query(async ({ ctx, input }) => signalStats(ctx.user.id, input.scope)),

@@ -62,7 +62,9 @@ function ReadingTile({ r, label, k, shown }: { r?: Reading; label: string; k: st
   );
 }
 
-function SignalTab() {
+type Preset = { pair: string; frame: string; n: number } | null;
+
+function SignalTab({ preset }: { preset: Preset }) {
   const meta = trpc.tradingAnalysis.signalBotMeta.useQuery(undefined, { refetchInterval: 60_000 });
   const [pair, setPair] = useState("EURUSD");
   const [frame, setFrame] = useState("1m");
@@ -88,6 +90,13 @@ function SignalTab() {
   }, [trade?.id]);
 
   const run = () => { analyze.reset(); analyze.mutate({ pair, frame, durationBy }); };
+  // a pair picked in "فرص الآن" arrives here and is analysed at once
+  useEffect(() => {
+    if (!preset) return;
+    setPair(preset.pair); setFrame(preset.frame);
+    analyze.reset(); analyze.mutate({ pair: preset.pair, frame: preset.frame, durationBy });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preset?.n]);
   const busy = analyze.isPending;
   const closed = meta.data && !meta.data.marketOpen;
   const up = trade?.direction === "HIGHER";
@@ -233,6 +242,92 @@ function SignalTab() {
   );
 }
 
+const VOTE_SHORT: Record<string, string> = { f_ribbon: "متوسطات", f_cross: "تقاطعات", f_rsi: "RSI×4", f_power: "قوة الدفع" };
+
+/** Opportunities now: the fusion engines over every live pair; tap one to analyse it. */
+function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) {
+  const [frame, setFrame] = useState("1m");
+  const q = trpc.tradingAnalysis.signalBotScan.useQuery({ frame }, { refetchInterval: 15_000, retry: false });
+  const d = q.data as any;
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  // buzz once when a pair turns strong
+  const [seen, setSeen] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (!d?.rows) return;
+    const strong = d.rows.filter((r: any) => Math.abs(r.score) >= 2).map((r: any) => `${frame}:${r.pair}:${r.barTime}`);
+    const fresh = strong.filter((k: string) => !seen.has(k));
+    if (fresh.length && seen.size > 0) { try { navigator.vibrate?.(200); } catch { /* not supported */ } }
+    if (fresh.length) setSeen(new Set([...seen, ...strong]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [d?.at]);
+  const strong = (d?.rows ?? []).filter((r: any) => Math.abs(r.score) >= 2);
+  const weak = (d?.rows ?? []).filter((r: any) => Math.abs(r.score) === 1);
+  const none = (d?.rows ?? []).filter((r: any) => r.score === 0);
+  const Row = ({ r }: { r: any }) => {
+    const up = r.direction === "HIGHER";
+    return (
+      <button onClick={() => onPick(r.pair, frame)}
+        className={`w-full text-right rounded-2xl border p-3 flex items-center gap-3 active:scale-[0.99] ${Math.abs(r.score) >= 2 ? (up ? "border-emerald-400/50 bg-emerald-500/10" : "border-red-400/50 bg-red-500/10") : "border-white/10 bg-white/[0.03]"}`}>
+        <div className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${r.direction ? (up ? "bg-emerald-500" : "bg-red-500") : "bg-white/10"}`}>
+          {r.direction ? (up ? <TrendingUp className="w-5 h-5 text-black" /> : <TrendingDown className="w-5 h-5 text-black" />) : <Activity className="w-5 h-5 text-white/50" />}
+        </div>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="font-bold">{r.label}</span>
+            {r.direction && <span className={`text-[12px] font-bold ${up ? "text-emerald-300" : "text-red-300"}`}>{up ? "صاعد" : "هابط"}</span>}
+            <span className="mr-auto font-mono text-[12px] text-white/50">{r.price?.toFixed(r.decimals)}</span>
+          </div>
+          <div className="flex flex-wrap gap-1 mt-1">
+            {r.votes.map((v: any) => (
+              <span key={v.key} className={`text-[10px] px-1.5 py-0.5 rounded ${v.vote > 0 ? "bg-emerald-500/20 text-emerald-200" : v.vote < 0 ? "bg-red-500/20 text-red-200" : "bg-white/5 text-white/35"}`}>
+                {VOTE_SHORT[v.key] ?? v.key} {v.vote > 0 ? "↑" : v.vote < 0 ? "↓" : "·"}
+              </span>
+            ))}
+          </div>
+        </div>
+        <span className={`text-[13px] font-black px-2 py-1 rounded-lg ${Math.abs(r.score) >= 2 ? "bg-violet-500 text-black" : "bg-white/10 text-white/60"}`}>{r.score > 0 ? "+" : ""}{r.score}</span>
+      </button>
+    );
+  };
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap gap-1.5">
+        {Object.keys(FRAME_LABEL).map(f => (
+          <button key={f} onClick={() => setFrame(f)}
+            className={`px-3 py-1.5 rounded-xl text-[13px] border ${frame === f ? "bg-orange-500 border-orange-400 text-black font-bold" : "border-white/10 text-white/70 bg-white/[0.03]"}`}>
+            {FRAME_LABEL[f]}
+          </button>
+        ))}
+      </div>
+      <div className="flex items-center justify-between text-[11px] text-white/45">
+        <span className="inline-flex items-center gap-1"><Radio className="w-3 h-3 text-emerald-400" />مسح {d?.rows?.length ?? "…"} زوجاً حياً · يتحدّث كل 15 ث</span>
+        <span>{d?.at ? `منذ ${Math.max(0, Math.round((now - d.at) / 1000))} ث` : ""}</span>
+      </div>
+      {q.error && <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[13px] text-amber-200">{q.error.message}</div>}
+      {q.isLoading && <div className="flex justify-center py-10"><Loader2 className="w-6 h-6 animate-spin text-white/50" /></div>}
+      {d && (
+        <>
+          <div className="text-[12px] font-bold text-violet-300">اندماج قوي الآن (±2 فأكثر)</div>
+          {strong.length ? strong.map((r: any) => <Row key={r.pair} r={r} />)
+            : <div className="rounded-2xl border border-white/5 bg-white/[0.02] p-4 text-center text-[13px] text-white/45">لا يوجد اندماج قوي على هذا الفريم الآن — انتظر أو جرّب فريماً آخر</div>}
+          {weak.length > 0 && <div className="text-[12px] font-bold text-white/50 pt-1">اندماج ضعيف (±1)</div>}
+          {weak.map((r: any) => <Row key={r.pair} r={r} />)}
+          {none.length > 0 && (
+            <details className="rounded-2xl border border-white/5 p-2">
+              <summary className="text-[12px] text-white/40 cursor-pointer">بلا تلاقي ({none.length})</summary>
+              <div className="space-y-2 mt-2">{none.map((r: any) => <Row key={r.pair} r={r} />)}</div>
+            </details>
+          )}
+          <p className="text-[11px] text-white/40 leading-relaxed">
+            الإشارة على الشمعة المغلقة الأخيرة. اضغط على زوج لتحليله فوراً وتسجيل الصفقة. مقاس: الاندماج القوي ≈51–53% فوز، والتعادل 54.05% عند عائد 85% — راقب تبويب "اليوم".
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 function TodayTab() {
   const [scope, setScope] = useState<"today" | "all">("today");
   const q = trpc.tradingAnalysis.signalBotStats.useQuery({ scope }, { refetchInterval: 5000 });
@@ -320,8 +415,10 @@ function TodayTab() {
 }
 
 export default function SignalBot() {
-  const [tab, setTab] = useState<"signal" | "today">("signal");
-  const title = useMemo(() => (tab === "signal" ? "الإشارة" : "سجل النتائج"), [tab]);
+  const [tab, setTab] = useState<"signal" | "scan" | "today">("signal");
+  const [preset, setPreset] = useState<Preset>(null);
+  const title = useMemo(() => (tab === "signal" ? "الإشارة" : tab === "scan" ? "فرص الآن" : "سجل النتائج"), [tab]);
+  const pick = (pair: string, frame: string) => { setPreset(p => ({ pair, frame, n: (p?.n ?? 0) + 1 })); setTab("signal"); };
   return (
     <div dir="rtl" className="min-h-[100dvh] bg-[#0b0b0d] text-white flex flex-col">
       <header className="sticky top-0 z-10 bg-[#0b0b0d]/90 backdrop-blur border-b border-white/5">
@@ -336,11 +433,14 @@ export default function SignalBot() {
       </header>
       <main className="flex-1 w-full max-w-md mx-auto px-4 py-4 pb-24">
         <h1 className="text-2xl font-black mb-3">{title}</h1>
-        {tab === "signal" ? <SignalTab /> : <TodayTab />}
+        {/* SignalTab stays mounted so a running countdown survives a tab switch */}
+        <div className={tab === "signal" ? "" : "hidden"}><SignalTab preset={preset} /></div>
+        {tab === "scan" && <ScanTab onPick={pick} />}
+        {tab === "today" && <TodayTab />}
       </main>
       <nav className="fixed bottom-0 inset-x-0 bg-[#0b0b0d]/95 backdrop-blur border-t border-white/5" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
-        <div className="max-w-md mx-auto grid grid-cols-2 h-16">
-          {([["signal", "الإشارة", Zap], ["today", "اليوم", CalendarDays]] as const).map(([k, label, Icon]) => (
+        <div className="max-w-md mx-auto grid grid-cols-3 h-16">
+          {([["signal", "الإشارة", Zap], ["scan", "فرص الآن", Radio], ["today", "اليوم", CalendarDays]] as const).map(([k, label, Icon]) => (
             <button key={k} onClick={() => setTab(k)} className={`flex flex-col items-center justify-center gap-1 text-[12px] ${tab === k ? "text-orange-400" : "text-white/50"}`}>
               <Icon className="w-5 h-5" />{label}
             </button>
