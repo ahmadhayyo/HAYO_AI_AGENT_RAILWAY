@@ -37,6 +37,21 @@ interface IntelReport { ssl:string[]; root:string[]; crypto:string[]; secrets:st
 // Payload passed from other reverse-engineering tabs into the Strix pentest tab.
 type StrixPrefill={ target?:string; targetType?:"url"|"domain"|"ip"|"path"|"apispec"; instruction?:string; files?:{name:string;dataB64:string;size:number}[]; sourceFiles?:{path:string;contentB64:string}[]; };
 function b64utf8(s:string){ try{ return btoa(unescape(encodeURIComponent(s))); }catch{ return btoa(s); } }
+// Unified findings aggregation across all reverse-engineering sections.
+type UFinding={source:string;severity:"critical"|"high"|"medium"|"low"|"info";title:string;detail:string};
+function normSev(s:any):UFinding["severity"]{ const v=String(s||"").toLowerCase(); if(v.includes("crit"))return "critical"; if(v==="high"||v.includes("high"))return "high"; if(v.includes("med"))return "medium"; if(v==="low"||v.includes("low"))return "low"; return "info"; }
+function collectFindings(obj:any,source:string,out:UFinding[],depth=0,seen:Set<any>=new Set()):UFinding[]{
+  if(!obj||typeof obj!=="object"||depth>5||seen.has(obj)) return out;
+  seen.add(obj);
+  if(Array.isArray(obj)){ for(const it of obj) collectFindings(it,source,out,depth+1,seen); return out; }
+  if(typeof obj.severity==="string"&&(obj.title||obj.category||obj.value||obj.detail||obj.description||obj.name)){
+    out.push({ source, severity:normSev(obj.severity),
+      title:String(obj.title||obj.name||obj.category||obj.value||"ثغرة").slice(0,180),
+      detail:String(obj.description||obj.detail||(Array.isArray(obj.evidence)?obj.evidence.join(" · "):"")||"").slice(0,600) });
+  }
+  for(const k of Object.keys(obj)){ const v=(obj as any)[k]; if(v&&typeof v==="object") collectFindings(v,source,out,depth+1,seen); }
+  return out;
+}
 interface SmartModifyResult { modifications:Array<{filePath:string;explanation:string;originalSnippet:string;modifiedSnippet:string}>; summary:string; filesModified:number; }
 
 // ═══ Constants ═══
@@ -518,7 +533,7 @@ export default function ReverseEngineer(){
   const efRef=useRef<HTMLInputElement>(null);
   const cfRef=useRef<HTMLInputElement>(null);
   const editBufRef=useRef<File|null>(null);
-  type Tab="analyze"|"clone"|"edit"|"intel"|"forensics"|"cloudpen"|"strix";
+  type Tab="analyze"|"clone"|"edit"|"intel"|"forensics"|"cloudpen"|"strix"|"report";
   const[tab,setTab]=useState<Tab>("analyze");
 
   // Disclaimer
@@ -527,6 +542,7 @@ export default function ReverseEngineer(){
 
   // ══ Strix bridge: let other tabs hand a target (+context) to the Strix tab ══
   const[strixPrefill,setStrixPrefill]=useState<StrixPrefill|null>(null);
+  const[strixFindings,setStrixFindings]=useState<StrixFinding[]>([]);
   const sendToStrix=(p:StrixPrefill)=>{ setStrixPrefill(p); setTab("strix"); toast.success("أُرسل الهدف إلى Strix"); };
   function sendIntelToStrix(){
     const urls=[...new Set([...(intel?.urls||[]),...((advScan?.net?.endpoints as string[])||[])])].filter(u=>/^https?:\/\//i.test(u));
@@ -1041,6 +1057,33 @@ export default function ReverseEngineer(){
 
   // ═══ TAB 4 HANDLERS ═══
   const iSess=eSess?.sessionId||aSessId;
+  // Stage 3 — one report merging findings from every section.
+  const unifiedFindings=useMemo(()=>{
+    const out:UFinding[]=[];
+    collectFindings(res?.vulnerabilities,"تحليل",out);
+    collectFindings(aiVulns,"تحليل AI",out);
+    collectFindings(advScan,"فحص متقدم",out);
+    collectFindings(cResult?.secrets,"استنساخ",out);
+    collectFindings(cpResult,"اختراق سحابي",out);
+    collectFindings(strixFindings,"Strix",out);
+    (intel?.secrets||[]).slice(0,60).forEach(s=>out.push({source:"استخبارات",severity:"info",title:"سر/مفتاح مكتشف",detail:String(s).slice(0,200)}));
+    const seen=new Set<string>(); const uniq:UFinding[]=[];
+    for(const f of out){ const k=f.source+"|"+f.severity+"|"+f.title; if(seen.has(k))continue; seen.add(k); uniq.push(f); }
+    const order:Record<string,number>={critical:0,high:1,medium:2,low:3,info:4};
+    return uniq.sort((a,b)=>(order[a.severity]??9)-(order[b.severity]??9));
+  },[res,aiVulns,advScan,cResult,cpResult,strixFindings,intel]);
+  function exportUnifiedReport(fmt:"md"|"json"){
+    const counts=unifiedFindings.reduce((a,f)=>{a[f.severity]=(a[f.severity]||0)+1;return a;},{} as Record<string,number>);
+    let blob:Blob,name:string;
+    if(fmt==="json"){ blob=new Blob([JSON.stringify({generatedAt:new Date().toISOString(),counts,findings:unifiedFindings},null,2)],{type:"application/json"}); name="hayo-unified-report.json"; }
+    else{
+      const L=["# تقرير الهندسة العكسية الموحّد","",`التاريخ: ${new Date().toLocaleString()}`,"",`الإجمالي: ${unifiedFindings.length} — حرج ${counts.critical||0} · عالٍ ${counts.high||0} · متوسط ${counts.medium||0} · منخفض ${counts.low||0} · معلومة ${counts.info||0}`,""];
+      for(const f of unifiedFindings){ L.push(`## [${f.severity.toUpperCase()}] ${f.title}`); L.push(`المصدر: ${f.source}`); if(f.detail)L.push("",f.detail); L.push(""); }
+      blob=new Blob([L.join("\n")],{type:"text/markdown"}); name="hayo-unified-report.md";
+    }
+    const url=URL.createObjectURL(blob); const a=document.createElement("a"); a.href=url; a.download=name; a.click(); URL.revokeObjectURL(url);
+    toast.success("تم تنزيل التقرير");
+  }
   const doIntel=async()=>{
     if(!iSess){toast.error("افتح ملفاً أولاً");return;}setIntelLoading(true);setIntel(null);
     try{const r=await fetchRE("/api/reverse/intelligence-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId:iSess})});const d=await r.json();if(!r.ok){toast.error(d.error);return;}setIntel(d);}catch(e:any){toast.error(e.message);}finally{setIntelLoading(false);}
@@ -1355,7 +1398,7 @@ export default function ReverseEngineer(){
   const[tools,setTools]=useState<any>(null);
   const loadTools=async()=>{setShowTools(t=>!t);if(tools)return;try{const r=await fetch("/api/reverse/check-tools",{credentials:"include"});const d=await r.json();setTools(d);}catch{}};
 
-  const tabs:{id:Tab;label:string;icon:any}[]=[{id:"analyze",label:"تحليل",icon:Eye},{id:"clone",label:"استنساخ",icon:GitBranch},{id:"edit",label:"تحرير & بناء",icon:Hammer},{id:"intel",label:"استخبارات",icon:Fingerprint},{id:"forensics",label:"طب شرعي",icon:Microscope},{id:"cloudpen",label:"اختراق سحابي",icon:Database},{id:"strix",label:"Strix",icon:Bug}];
+  const tabs:{id:Tab;label:string;icon:any}[]=[{id:"analyze",label:"تحليل",icon:Eye},{id:"clone",label:"استنساخ",icon:GitBranch},{id:"edit",label:"تحرير & بناء",icon:Hammer},{id:"intel",label:"استخبارات",icon:Fingerprint},{id:"forensics",label:"طب شرعي",icon:Microscope},{id:"cloudpen",label:"اختراق سحابي",icon:Database},{id:"strix",label:"Strix",icon:Bug},{id:"report",label:"التقرير",icon:FileOutput}];
 
   // ═══ PLAN GATE — Professional & Business subscribers only ═══
   if(planResolved && !planAllowed){
@@ -4549,7 +4592,40 @@ export default function ReverseEngineer(){
         </>}
       </div>}
 
-      {tab==="strix"&&<StrixPanel prefill={strixPrefill} onConsumePrefill={()=>setStrixPrefill(null)}/>}
+      {tab==="strix"&&<StrixPanel prefill={strixPrefill} onConsumePrefill={()=>setStrixPrefill(null)} onFindings={setStrixFindings}/>}
+
+      {/* ═══ TAB 8: UNIFIED REPORT ═══ */}
+      {tab==="report"&&<div className="flex-1 flex flex-col gap-4 min-h-0 overflow-y-auto" dir="rtl">
+        <div className="flex items-center justify-between flex-wrap gap-3 p-4 rounded-xl bg-gradient-to-l from-cyan-500/10 to-blue-500/5 border border-cyan-500/20">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-cyan-500/15 border border-cyan-500/30"><FileOutput className="w-6 h-6 text-cyan-400"/></div>
+            <div>
+              <div className="text-base font-bold">التقرير الموحّد</div>
+              <div className="text-xs text-muted-foreground">يجمع ثغرات كل الأقسام: تحليل · استخبارات · استنساخ · اختراق سحابي · Strix</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button onClick={()=>exportUnifiedReport("md")} size="sm" variant="outline" className="h-8 gap-1 text-xs"><FileText className="w-3.5 h-3.5"/>Markdown</Button>
+            <Button onClick={()=>exportUnifiedReport("json")} size="sm" variant="outline" className="h-8 gap-1 text-xs"><FileJson className="w-3.5 h-3.5"/>JSON</Button>
+          </div>
+        </div>
+        {(()=>{ const c=unifiedFindings.reduce((a,f)=>{a[f.severity]=(a[f.severity]||0)+1;return a;},{} as Record<string,number>); const cells=[["critical","حرج","text-red-300 border-red-500/30 bg-red-500/10"],["high","عالٍ","text-orange-300 border-orange-500/30 bg-orange-500/10"],["medium","متوسط","text-yellow-300 border-yellow-500/30 bg-yellow-500/10"],["low","منخفض","text-emerald-300 border-emerald-500/30 bg-emerald-500/10"],["info","معلومة","text-gray-300 border-gray-500/30 bg-gray-500/10"]] as const; return(
+          <div className="grid grid-cols-3 md:grid-cols-5 gap-2">
+            {cells.map(([k,l,cls])=><div key={k} className={`p-3 rounded-xl border text-center ${cls}`}><div className="text-2xl font-bold">{c[k]||0}</div><div className="text-xs">{l}</div></div>)}
+          </div>); })()}
+        {unifiedFindings.length===0?
+          <div className="flex-1 flex flex-col items-center justify-center text-muted-foreground text-sm py-12"><Shield className="w-10 h-10 mb-3 opacity-20"/><p>لا ثغرات مُجمّعة بعد — شغّل فحصاً في أي قسم (تحليل، استخبارات، اختراق سحابي، أو Strix).</p></div>
+          :<div className="rounded-xl border border-border/50 divide-y divide-border/30">
+            {unifiedFindings.map((f,i)=><div key={i} className="p-3 space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className={`text-[10px] px-2 py-0.5 rounded-full border ${sevColor(f.severity)}`}>{f.severity}</span>
+                <span className="text-sm font-semibold break-words">{f.title}</span>
+                <span className="mr-auto text-[10px] px-2 py-0.5 rounded-full bg-muted/30 border border-border/50 text-muted-foreground shrink-0">{f.source}</span>
+              </div>
+              {f.detail&&<div className="text-xs text-muted-foreground whitespace-pre-wrap break-words">{f.detail}</div>}
+            </div>)}
+          </div>}
+      </div>}
 
       {/* Native (.so) analysis result dialog */}
       <Dialog open={nativeOpen} onOpenChange={setNativeOpen}>
@@ -4601,7 +4677,7 @@ function sevColor(s?:string){
   return"bg-muted/30 text-muted-foreground border-border/50";
 }
 
-function StrixPanel({prefill,onConsumePrefill}:{prefill?:StrixPrefill|null;onConsumePrefill?:()=>void}){
+function StrixPanel({prefill,onConsumePrefill,onFindings}:{prefill?:StrixPrefill|null;onConsumePrefill?:()=>void;onFindings?:(f:StrixFinding[])=>void}){
   const [engine,setEngine]=useState<StrixEngine|null>(null);
   const [health,setHealth]=useState<StrixHealth|null>(null);
   const [checking,setChecking]=useState(false);
@@ -4646,6 +4722,9 @@ function StrixPanel({prefill,onConsumePrefill}:{prefill?:StrixPrefill|null;onCon
     onConsumePrefill?.();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[prefill]);
+  // surface findings to the parent for the unified report
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(()=>{ onFindings?.(findings); },[findings]);
 
   function stream(id:string){
     esRef.current?.close();
