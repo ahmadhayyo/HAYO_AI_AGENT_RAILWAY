@@ -338,6 +338,7 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
         <span>{d?.at ? `منذ ${Math.max(0, Math.round((now - d.at) / 1000))} ث` : ""}</span>
       </div>
       {d?.fxClosed && <div className="rounded-2xl border border-sky-400/30 bg-sky-500/10 p-2.5 text-[12px] text-sky-200">الفوركس مغلق — الماسح يعرض العملات الرقمية فقط (BTC وETH تتداول 24/7).</div>}
+      {d?.warmingUp > 0 && <div className="rounded-2xl border border-violet-400/30 bg-violet-500/10 p-2.5 text-[12px] text-violet-200">يجمع الأسعار اللحظية لـ{d.warmingUp} زوجاً — محركات الاندماج تحتاج 60 شمعة: نحو {Math.round(({ "5s": 5, "15s": 15, "30s": 30 } as Record<string, number>)[frame] ?? 5)} دقيقة بعد إعادة تشغيل الخادم.</div>}
       {q.error && <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[13px] text-amber-200">{q.error.message}</div>}
       {q.isLoading && <div className="flex justify-center py-10"><Loader2 className="w-6 h-6 animate-spin text-white/50" /></div>}
       {d && (

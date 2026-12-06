@@ -531,7 +531,7 @@ export interface ScanRow {
   pair: string; label: string; score: number; direction: "HIGHER" | "LOWER" | null;
   votes: { key: string; vote: number; detail: string }[]; price: number | null; decimals: number; barTime: number;
 }
-export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number; fxClosed: boolean }
+export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number; fxClosed: boolean; warmingUp: number }
 const scanCache = new Map<string, ScanResult>();
 
 /** Closed bars of a frame for one pair (seconds frames from live ticks). */
@@ -554,11 +554,11 @@ export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
   const sec = BOT_FRAMES[frame], now = Date.now();
   const hit = scanCache.get(frame);
   if (hit && Math.floor(hit.at / (sec * 1000)) === Math.floor(now / (sec * 1000)) && now - hit.at < Math.max(10_000, sec * 1000)) return hit;
-  let errors = 0;
+  let errors = 0, warming = 0;
   const rows = await Promise.all(Object.keys(BOT_PAIRS).filter(p => !fxClosed || CRYPTO_PAIRS.has(p)).map(async (pair): Promise<ScanRow | null> => {
     try {
       const bars = await frameBars(pair, frame);
-      if (bars.length < 60) { errors++; return null; }
+      if (bars.length < 60) { errors++; if (sec < 60 && bars.length > 0) warming++; return null; }
       const f = fusionEngines(bars);
       const live = liveTick(BOT_PAIRS[pair]);
       return {
@@ -569,7 +569,7 @@ export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
     } catch { errors++; return null; }
   }));
   const out: ScanResult = {
-    frame, at: now, strongMin: 2, errors, fxClosed,
+    frame, at: now, strongMin: 2, errors, fxClosed, warmingUp: warming,
     rows: rows.filter((r): r is ScanRow => !!r).sort((a, b) => Math.abs(b.score) - Math.abs(a.score) || a.pair.localeCompare(b.pair)),
   };
   scanCache.set(frame, out);

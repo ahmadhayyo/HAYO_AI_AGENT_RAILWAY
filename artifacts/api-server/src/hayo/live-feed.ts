@@ -369,9 +369,10 @@ async function runBinancePoll(): Promise<void> {
 // Deriv's FX window opens Monday 00:00 UTC (dead Sun 21:00-24:00) and OANDA needs an account;
 // Yahoo's public websocket streams spot FX all session long (~0.5 ticks/s per pair). Lowest
 // priority: it never overrides a live OANDA/Deriv price, it only fills their gaps.
+// USD-base pairs stream under Yahoo's short tickers (JPY=X = USD/JPY, ...): "USDJPY=X" never ticks.
 const YAHOO_FX: Record<string, string> = {
-  "EUR/USD": "EURUSD=X", "USD/JPY": "USDJPY=X", "GBP/USD": "GBPUSD=X", "GBP/JPY": "GBPJPY=X",
-  "USD/CHF": "USDCHF=X", "AUD/USD": "AUDUSD=X", "NZD/USD": "NZDUSD=X", "USD/CAD": "USDCAD=X",
+  "EUR/USD": "EURUSD=X", "USD/JPY": "JPY=X", "GBP/USD": "GBPUSD=X", "GBP/JPY": "GBPJPY=X",
+  "USD/CHF": "CHF=X", "AUD/USD": "AUDUSD=X", "NZD/USD": "NZDUSD=X", "USD/CAD": "CAD=X",
   "EUR/GBP": "EURGBP=X", "EUR/JPY": "EURJPY=X", "EUR/CHF": "EURCHF=X", "AUD/CAD": "AUDCAD=X",
 };
 const SYMBOL_OF_YAHOO: Record<string, string> = Object.fromEntries(Object.entries(YAHOO_FX).map(([k, v]) => [v, k]));
