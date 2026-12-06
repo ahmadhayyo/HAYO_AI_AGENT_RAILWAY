@@ -4827,7 +4827,7 @@ function StrixPanel({prefill,onConsumePrefill,onFindings}:{prefill?:StrixPrefill
   function onPickFiles(e:React.ChangeEvent<HTMLInputElement>){
     const list=Array.from(e.target.files||[]); e.target.value="";
     for(const file of list){
-      if(file.size>15*1024*1024){ toast.error(`${file.name}: أكبر من 15MB`); continue; }
+      if(file.size>180*1024*1024){ toast.error(`${file.name}: أكبر من الحد الأقصى 180MB (للتطبيقات الضخمة استخدم رفع "التحليل" حتى 500MB)`); continue; }
       const reader=new FileReader();
       reader.onload=()=>{ const s=String(reader.result||""); const b64=s.slice(s.indexOf(",")+1); setFiles(p=>[...p.filter(x=>x.name!==file.name),{name:file.name,dataB64:b64,size:file.size}]); };
       reader.readAsDataURL(file);

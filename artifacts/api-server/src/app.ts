@@ -74,8 +74,8 @@ app.use(
 );
 // Body limits: generous enough for base64 build payloads, far below the old 600mb
 // to shrink the memory-exhaustion surface. (Large binary uploads use multer, not JSON.)
-app.use(express.json({ limit: "100mb" }));
-app.use(express.urlencoded({ limit: "100mb", extended: true }));
+app.use(express.json({ limit: "256mb" }));
+app.use(express.urlencoded({ limit: "256mb", extended: true }));
 app.use(cookieParser() as unknown as RequestHandler);
 
 // ─── Security Middleware ─────────────────────────────────────────
