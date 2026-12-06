@@ -98,7 +98,11 @@ function SignalTab({ preset }: { preset: Preset }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preset?.n]);
   const busy = analyze.isPending;
-  const closed = meta.data && !meta.data.marketOpen;
+  const crypto: string[] = (meta.data as any)?.crypto ?? ["BTCUSD", "ETHUSD"];
+  const fxClosed = !!meta.data && !meta.data.marketOpen;
+  const closed = fxClosed && !crypto.includes(pair);
+  // weekend: start on a crypto pair so the bot can be used right away
+  useEffect(() => { if (fxClosed && !crypto.includes(pair)) setPair("BTCUSD"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [fxClosed]);
   const up = trade?.direction === "HIGHER";
   const dec = res?.decimals ?? 5;
   const showResult = !!trade && revealed >= 8;
@@ -107,7 +111,17 @@ function SignalTab({ preset }: { preset: Preset }) {
     <div className="space-y-3">
       {closed && (
         <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[13px] text-amber-200">
-          السوق مغلق الآن — الأزواج الحية تعمل من الأحد 21:00 إلى الجمعة 21:00 بتوقيت UTC.
+          سوق الفوركس مغلق الآن — يعمل من الأحد 21:00 إلى الجمعة 21:00 بتوقيت UTC.
+          <div className="mt-2 flex gap-2">
+            {crypto.map(c => (
+              <button key={c} onClick={() => setPair(c)} className="px-3 py-1 rounded-lg bg-amber-400 text-black font-bold text-[12px]">جرّب {c.slice(0, 3)}/USD الآن (24/7)</button>
+            ))}
+          </div>
+        </div>
+      )}
+      {fxClosed && !closed && (
+        <div className="rounded-2xl border border-sky-400/30 bg-sky-500/10 p-2.5 text-[12px] text-sky-200">
+          الفوركس مغلق — تعمل الآن على عملة رقمية (تتداول 24/7). النتائج تُسجَّل في نفس السجل.
         </div>
       )}
 
@@ -323,6 +337,7 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
         <span className="inline-flex items-center gap-1"><Radio className="w-3 h-3 text-emerald-400" />مسح {d?.rows?.length ?? "…"} زوجاً حياً · يتحدّث كل 15 ث</span>
         <span>{d?.at ? `منذ ${Math.max(0, Math.round((now - d.at) / 1000))} ث` : ""}</span>
       </div>
+      {d?.fxClosed && <div className="rounded-2xl border border-sky-400/30 bg-sky-500/10 p-2.5 text-[12px] text-sky-200">الفوركس مغلق — الماسح يعرض العملات الرقمية فقط (BTC وETH تتداول 24/7).</div>}
       {q.error && <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[13px] text-amber-200">{q.error.message}</div>}
       {q.isLoading && <div className="flex justify-center py-10"><Loader2 className="w-6 h-6 animate-spin text-white/50" /></div>}
       {d && (

@@ -22,6 +22,7 @@ export const BOT_PAIRS: Record<string, string> = {
   EURUSD: "EUR/USD", GBPUSD: "GBP/USD", USDJPY: "USD/JPY", GBPJPY: "GBP/JPY", USDCHF: "USD/CHF",
   AUDUSD: "AUD/USD", NZDUSD: "NZD/USD", USDCAD: "USD/CAD", EURGBP: "EUR/GBP", EURJPY: "EUR/JPY",
   EURCHF: "EUR/CHF", AUDCAD: "AUD/CAD", XAUUSD: "XAU/USD", XAGUSD: "XAG/USD",
+  BTCUSD: "BTC/USD", ETHUSD: "ETH/USD",                       // crypto: trades 24/7 (Binance live)
 };
 export const BOT_FRAMES: Record<string, number> = { "5s": 5, "15s": 15, "30s": 30, "1m": 60, "2m": 120, "3m": 180, "5m": 300, "15m": 900 };
 export type BotFrame = keyof typeof BOT_FRAMES;
@@ -39,13 +40,19 @@ export interface BotTrade {
 
 interface Bar { t: number; o: number; h: number; l: number; c: number }
 
+/** Crypto trades 24/7 — the bot and the scanner keep working on weekends with these. */
+export const CRYPTO_PAIRS = new Set(["BTCUSD", "ETHUSD"]);
+export const pairOpen = (pair: string) => CRYPTO_PAIRS.has(pair) || isFxMarketOpen();
+
 function pipOf(pair: string): number {
+  if (pair === "BTCUSD") return 1;
+  if (pair === "ETHUSD") return 0.1;
   if (pair === "XAUUSD") return 0.1;
   if (pair === "XAGUSD") return 0.01;
   return pair.endsWith("JPY") ? 0.01 : 0.0001;
 }
 export function decimalsOf(pair: string): number {
-  return pair === "XAUUSD" ? 2 : pair === "XAGUSD" ? 3 : pair.endsWith("JPY") ? 3 : 5;
+  return CRYPTO_PAIRS.has(pair) || pair === "XAUUSD" ? 2 : pair === "XAGUSD" ? 3 : pair.endsWith("JPY") ? 3 : 5;
 }
 
 // ── candles (closed only), small cache so repeated presses do not hammer the feeds ──
@@ -293,7 +300,7 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   if (!symbol) throw new Error("زوج غير مدعوم");
   const frameSec = BOT_FRAMES[frame];
   if (!frameSec) throw new Error("فريم غير مدعوم");
-  if (!isFxMarketOpen()) throw new Error("السوق مغلق الآن (عطلة نهاية الأسبوع) — الأزواج الحية تعمل من الأحد 21:00 إلى الجمعة 21:00 UTC");
+  if (!pairOpen(pair)) throw new Error("سوق الفوركس مغلق الآن (عطلة نهاية الأسبوع) — يعمل من الأحد 21:00 إلى الجمعة 21:00 UTC. BTC/USD وETH/USD متاحان الآن 24/7");
   startLiveFeed();
   const nowSec = Math.floor(Date.now() / 1000);
   const isSec = frameSec < 60;
@@ -515,7 +522,7 @@ export interface ScanRow {
   pair: string; label: string; score: number; direction: "HIGHER" | "LOWER" | null;
   votes: { key: string; vote: number; detail: string }[]; price: number | null; decimals: number; barTime: number;
 }
-export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number }
+export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number; fxClosed: boolean }
 const scanCache = new Map<string, ScanResult>();
 
 /** Closed bars of a frame for one pair (seconds frames from live ticks). */
@@ -533,13 +540,13 @@ async function frameBars(pair: string, frame: BotFrame): Promise<Bar[]> {
  */
 export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
   if (!BOT_FRAMES[frame]) throw new Error("فريم غير مدعوم");
-  if (!isFxMarketOpen()) throw new Error("السوق مغلق الآن — الماسح يعمل من الأحد 21:00 إلى الجمعة 21:00 UTC");
+  const fxClosed = !isFxMarketOpen();                           // weekend: scan the crypto pairs only
   startLiveFeed();
   const sec = BOT_FRAMES[frame], now = Date.now();
   const hit = scanCache.get(frame);
   if (hit && Math.floor(hit.at / (sec * 1000)) === Math.floor(now / (sec * 1000)) && now - hit.at < Math.max(10_000, sec * 1000)) return hit;
   let errors = 0;
-  const rows = await Promise.all(Object.keys(BOT_PAIRS).map(async (pair): Promise<ScanRow | null> => {
+  const rows = await Promise.all(Object.keys(BOT_PAIRS).filter(p => !fxClosed || CRYPTO_PAIRS.has(p)).map(async (pair): Promise<ScanRow | null> => {
     try {
       const bars = await frameBars(pair, frame);
       if (bars.length < 60) { errors++; return null; }
@@ -553,7 +560,7 @@ export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
     } catch { errors++; return null; }
   }));
   const out: ScanResult = {
-    frame, at: now, strongMin: 2, errors,
+    frame, at: now, strongMin: 2, errors, fxClosed,
     rows: rows.filter((r): r is ScanRow => !!r).sort((a, b) => Math.abs(b.score) - Math.abs(a.score) || a.pair.localeCompare(b.pair)),
   };
   scanCache.set(frame, out);

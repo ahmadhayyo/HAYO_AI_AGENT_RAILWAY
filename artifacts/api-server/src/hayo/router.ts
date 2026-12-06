@@ -16,7 +16,7 @@ import {
 import { technicalVerdict as unifiedVerdict, aiDecisionGates, type VerdictInput } from "./tech-verdict";
 import { aiConsensus, aiLevelsProblem, MIN_AI_ANSWERS, type AiConsensus } from "./ai-consensus";
 import { computeMarketReading, readingText, intervalSeconds, type MarketReading } from "./market-reading";
-import { analyzeSignal, getSignalTrade, signalStats, scanOpportunities, BOT_PAIRS, BOT_FRAMES, BREAKEVEN_WR as BOT_BREAKEVEN_WR, type BotFrame } from "./signal-bot";
+import { analyzeSignal, getSignalTrade, signalStats, scanOpportunities, CRYPTO_PAIRS, BOT_PAIRS, BOT_FRAMES, BREAKEVEN_WR as BOT_BREAKEVEN_WR, type BotFrame } from "./signal-bot";
 import { decide, type TechDecision } from "./tech-decision";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "./pro-analysis";
 import { fxSpread } from "./fx-sim";
@@ -3463,6 +3463,7 @@ const root = document.getElementById('root');`;
       pairs: Object.entries(BOT_PAIRS).map(([id, label]) => ({ id, label })),
       frames: Object.keys(BOT_FRAMES),
       marketOpen: isFxMarketOpen(),
+      crypto: [...CRYPTO_PAIRS],
       breakevenWr: BOT_BREAKEVEN_WR,
     })),
     signalBotAnalyze: tradingProcedure
