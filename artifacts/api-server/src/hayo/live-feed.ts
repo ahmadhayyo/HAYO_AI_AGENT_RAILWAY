@@ -44,7 +44,7 @@ const DERIV_SYMBOL: Record<string, string> = {
   "XAU/USD": "frxXAUUSD", "XAG/USD": "frxXAGUSD",
 };
 const SYMBOL_OF_DERIV: Record<string, string> = Object.fromEntries(Object.entries(DERIV_SYMBOL).map(([k, v]) => [v, k]));
-const PRIORITY: Record<string, number> = { "oanda-stream": 3, "deriv-stream": 2, "binance-live": 2 };
+const PRIORITY: Record<string, number> = { "oanda-stream": 3, "deriv-stream": 2, "binance-live": 2, "yahoo-stream": 1 };
 
 const FRESH_MS = 15_000;          // a tick older than this is not "live"
 const MINUTES_KEPT = 1500;        // > 1 day of 1-minute bars per instrument
@@ -74,7 +74,7 @@ const minutes = new Map<string, MinuteBar[]>();   // oldest-first
 // Since when each instrument has been covered WITHOUT a gap (a bar built from
 // ticks is only trusted when the stream saw its whole life).
 const coveredSince = new Map<string, number>();
-const state = { oanda: "off" as string, deriv: "off" as string, binance: "off" as string, oandaSince: 0, derivSince: 0, binanceSince: 0, lastError: "" };
+const state = { oanda: "off" as string, deriv: "off" as string, binance: "off" as string, yahoo: "off" as string, oandaSince: 0, derivSince: 0, binanceSince: 0, yahooSince: 0, lastError: "" };
 
 function onTick(symbol: string, bid: number, ask: number, at: number, source: string): void {
   if (!(bid > 0) || !(ask > 0) || !isFinite(at)) return;
@@ -365,6 +365,65 @@ async function runBinancePoll(): Promise<void> {
   }
 }
 
+// ─── Yahoo Finance streamer — keyless FX ticks, the fallback when Deriv/OANDA are silent ─────
+// Deriv's FX window opens Monday 00:00 UTC (dead Sun 21:00-24:00) and OANDA needs an account;
+// Yahoo's public websocket streams spot FX all session long (~0.5 ticks/s per pair). Lowest
+// priority: it never overrides a live OANDA/Deriv price, it only fills their gaps.
+const YAHOO_FX: Record<string, string> = {
+  "EUR/USD": "EURUSD=X", "USD/JPY": "USDJPY=X", "GBP/USD": "GBPUSD=X", "GBP/JPY": "GBPJPY=X",
+  "USD/CHF": "USDCHF=X", "AUD/USD": "AUDUSD=X", "NZD/USD": "NZDUSD=X", "USD/CAD": "USDCAD=X",
+  "EUR/GBP": "EURGBP=X", "EUR/JPY": "EURJPY=X", "EUR/CHF": "EURCHF=X", "AUD/CAD": "AUDCAD=X",
+};
+const SYMBOL_OF_YAHOO: Record<string, string> = Object.fromEntries(Object.entries(YAHOO_FX).map(([k, v]) => [v, k]));
+
+/** Minimal protobuf read of Yahoo's PricingData: field 1 = id (string), field 2 = price (float32). */
+export function decodeYahooPricing(b: Buffer): { id: string; price: number } | null {
+  let i = 0, id = "", price = NaN;
+  const varint = (): number => { let r = 0, s = 0, x = 0; do { x = b[i++]; r += (x & 0x7f) * 2 ** s; s += 7; } while (x & 0x80 && i < b.length); return r; };
+  while (i < b.length) {
+    const tag = varint(), field = Math.floor(tag / 8), wire = tag & 7;
+    if (wire === 0) varint();
+    else if (wire === 1) i += 8;
+    else if (wire === 2) { const len = varint(); if (field === 1) id = b.toString("utf8", i, i + len); i += len; }
+    else if (wire === 5) { if (field === 2) price = b.readFloatLE(i); i += 4; }
+    else return null;
+    if (id && isFinite(price)) break;
+  }
+  return id && isFinite(price) && price > 0 ? { id, price } : null;
+}
+
+async function runYahooStream(): Promise<void> {
+  let backoff = 2_000;
+  for (;;) {
+    await new Promise<void>((resolve) => {
+      let alive = 0;
+      const ws = new WebSocket("wss://streamer.finance.yahoo.com/?version=2", { headers: { Origin: "https://finance.yahoo.com", "User-Agent": "Mozilla/5.0" } });
+      const watchdog = setInterval(() => { if (Date.now() - alive > 90_000 && alive) ws.terminate(); }, 30_000);
+      ws.on("open", () => { alive = Date.now(); ws.send(JSON.stringify({ subscribe: Object.values(YAHOO_FX) })); });
+      ws.on("message", (raw) => {
+        alive = Date.now();
+        try {
+          const j = JSON.parse(raw.toString());
+          const p = decodeYahooPricing(Buffer.from(String(j.message ?? ""), "base64"));
+          const sym = p && SYMBOL_OF_YAHOO[p.id];
+          if (sym && p) {
+            // Yahoo sends float32 — round to the pair's real precision
+            const dec = sym.includes("JPY") ? 3 : 5;
+            const px = Number(p.price.toFixed(dec));
+            onTick(sym, px, px, Date.now(), "yahoo-stream");
+            if (state.yahoo !== "streaming") { state.yahoo = "streaming"; state.yahooSince = Date.now(); backoff = 2_000; console.log("[LiveFeed] Yahoo FX stream on (fallback ticks)"); }
+          }
+        } catch { /* ignore a malformed frame */ }
+      });
+      const done = () => { clearInterval(watchdog); resolve(); };
+      ws.on("close", done);
+      ws.on("error", (e) => { if (state.yahoo !== "failing") console.warn(`[LiveFeed] Yahoo stream: ${e?.message || e}`); state.yahoo = "failing"; });
+    });
+    await new Promise(r => setTimeout(r, backoff));
+    backoff = Math.min(backoff * 2, 60_000);
+  }
+}
+
 let started = false;
 /** Start the streams once (idempotent). */
 export function startLiveFeed(): void {
@@ -374,4 +433,5 @@ export function startLiveFeed(): void {
   void runOandaStream();
   if (process.env.HAYO_DERIV_FEED !== "off") void runDeriv();
   void runBinancePoll();
+  if (process.env.HAYO_YAHOO_FEED !== "off") void runYahooStream();
 }

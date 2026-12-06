@@ -455,8 +455,9 @@ ${lastBars}`;
     };
     const aiErr: Partial<Record<Vote["model"], string>> = {};
     // Gemini only with its OWN key (callProvider would otherwise answer with another model under its name);
-    // Flash for seconds frames (speed), Pro for minute frames (depth).
-    const gSlot: AIProvider = frameSec < 60 ? "gemini" : "geminiPro";
+    // Gemini Flash on every frame: in production Gemini 2.5 Pro exceeded the 25 s budget (thinking +
+    // retries -> "AI timeout") and exhausted the free-tier quota (429) within minutes.
+    const gSlot: AIProvider = "gemini";
     const geminiReady = hasNativeKey(gSlot);
     const [cv, gv] = await Promise.all([
       ask("claude", "claude", hasNativeKey("claude") ? "Claude" : "Claude (نموذج بديل)"),
