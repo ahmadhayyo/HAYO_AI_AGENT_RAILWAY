@@ -256,6 +256,11 @@ function isNativeAvailable(provider: AIProvider): boolean {
   return !!(process.env[config.envKey]);
 }
 
+/** True only when the provider has its OWN key (no OpenRouter / other-model substitute). */
+export function hasNativeKey(provider: AIProvider): boolean {
+  return isNativeAvailable(provider);
+}
+
 /** A slot is usable if it has a native key OR OpenRouter can serve it. */
 export function isProviderAvailable(provider: AIProvider): boolean {
   return isNativeAvailable(provider) || !!orKey();

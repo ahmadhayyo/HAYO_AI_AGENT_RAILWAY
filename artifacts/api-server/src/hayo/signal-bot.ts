@@ -16,7 +16,7 @@ import { sql } from "drizzle-orm";
 import { fetchOhlcFallback, dropFormingCandle, isFxMarketOpen, fetchRealtimePrice } from "./market-data";
 import { startLiveFeed, liveTick, recentTicks, tickAt } from "./live-feed";
 import { computeMarketReading, type MarketReading } from "./market-reading";
-import { callProvider } from "./providers";
+import { callProvider, hasNativeKey, type AIProvider } from "./providers";
 
 export const BOT_PAIRS: Record<string, string> = {
   EURUSD: "EUR/USD", GBPUSD: "GBP/USD", USDJPY: "USD/JPY", GBPJPY: "GBP/JPY", USDCHF: "USD/CHF",
@@ -397,8 +397,8 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   for (const v of fusion.votes) R.push({ key: v.key, label: v.label, value: v.detail, lean: v.vote });
   R.push({ key: "f_score", label: "قوة الاندماج", value: `${fusion.score > 0 ? "+" : ""}${fusion.score} من 4 — ${measuredTxt}`, lean: (Math.sign(fusion.score) as -1 | 0 | 1) });
 
-  // Claude decides (always a direction)
-  try {
+  // Claude + Gemini decide in parallel (always a direction); the measured fusion breaks a disagreement
+  {
     const sys = `You are a binary-options analyst for LIVE forex pairs (not OTC). You receive 8 readings, recent closed candles of the trading frame, statistical support/resistance levels and the live price.
 Decide the direction of price at expiry: HIGHER or LOWER. You MUST choose one — "wait" is not allowed.
 ${durationBy === "ai" ? `Also choose the expiry in candles of the frame (integer 1-7): short when price sits at a level and is reacting, longer when the higher trend and momentum agree.` : `The expiry is fixed at 1 candle of the frame.`}
@@ -421,21 +421,66 @@ Levels:
 ${lv}
 Last 20 closed ${frame} candles (O H L C, oldest first):
 ${lastBars}`;
-    const res = await Promise.race([
-      callProvider("claude", sys, msg),
-      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("AI timeout")), 25_000)),
+    type Vote = { model: "claude" | "gemini"; label: string; dir: "HIGHER" | "LOWER"; candles: number | null; conf: number | null; reason: string };
+    const ask = async (slot: AIProvider, model: Vote["model"], label: string): Promise<Vote | null> => {
+      try {
+        const res = await Promise.race([
+          callProvider(slot, sys, msg),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error("AI timeout")), 25_000)),
+        ]);
+        const m = String(res.content || "").match(/\{[\s\S]*\}/);
+        if (!m) return null;
+        const j = JSON.parse(m[0]);
+        if (j.direction !== "HIGHER" && j.direction !== "LOWER") return null;
+        const c = Math.round(Number(j.candles)), cf = Math.round(Number(j.confidence));
+        return {
+          model, label, dir: j.direction, candles: c >= 1 && c <= 7 ? c : null, conf: cf >= 1 && cf <= 100 ? cf : null,
+          reason: typeof j.reason === "string" ? j.reason.trim().slice(0, 220) : "",
+        };
+      } catch (e: any) { console.warn(`[SignalBot] ${model}:`, e?.message?.slice(0, 100)); return null; }
+    };
+    // Gemini only with its OWN key (callProvider would otherwise answer with another model under its name);
+    // Flash for seconds frames (speed), Pro for minute frames (depth).
+    const gSlot: AIProvider = frameSec < 60 ? "gemini" : "geminiPro";
+    const geminiReady = hasNativeKey(gSlot);
+    const [cv, gv] = await Promise.all([
+      ask("claude", "claude", hasNativeKey("claude") ? "Claude" : "Claude (نموذج بديل)"),
+      geminiReady ? ask(gSlot, "gemini", gSlot === "gemini" ? "Gemini Flash" : "Gemini Pro") : Promise.resolve(null),
     ]);
-    const m = String(res.content || "").match(/\{[\s\S]*\}/);
-    if (m) {
-      const j = JSON.parse(m[0]);
-      if (j.direction === "HIGHER" || j.direction === "LOWER") {
-        direction = j.direction; aiUsed = true; provider = String(res.provider || "claude");
-        const c = Math.round(Number(j.candles)); if (durationBy === "ai" && c >= 1 && c <= 7) candles = c;
-        const cf = Math.round(Number(j.confidence)); if (cf >= 1 && cf <= 100) confidence = cf;
-        if (typeof j.reason === "string" && j.reason.trim()) reason = j.reason.trim().slice(0, 300);
+    const word = (d: "HIGHER" | "LOWER") => (d === "HIGHER" ? "صاعد" : "هابط");
+    const vReading = (key: string, label: string, v: Vote | null, missing: string): BotReading =>
+      v ? { key, label: v.label, value: `${word(v.dir)}${v.conf ? ` · ثقة ${v.conf}%` : ""}${v.candles && durationBy === "ai" ? ` · ${v.candles} شمعة` : ""}`, lean: v.dir === "HIGHER" ? 1 : -1 }
+        : { key, label, value: missing, lean: 0 };
+    R.push(vReading("m_claude", "Claude", cv, "لم يرد"));
+    R.push(vReading("m_gemini", "Gemini", gv, geminiReady ? "لم يرد" : "غير مفعّل — أضف GEMINI_API_KEY في Railway"));
+    let agreeTxt = "لا رد من النماذج — قرار فني";
+    if (cv && gv) {
+      aiUsed = true; provider = "claude+gemini";
+      if (cv.dir === gv.dir) {
+        direction = cv.dir; agreeTxt = `اتفاق: ${word(cv.dir)}`;
+        const cs = [cv.conf, gv.conf].filter((x): x is number => x !== null);
+        if (cs.length) confidence = Math.round(cs.reduce((a, x) => a + x, 0) / cs.length);
+        const ks = [cv.candles, gv.candles].filter((x): x is number => x !== null);
+        if (durationBy === "ai" && ks.length) candles = Math.round(ks.reduce((a, x) => a + x, 0) / ks.length);
+        reason = `✅ اتفق النموذجان. Claude: ${cv.reason} | Gemini: ${gv.reason}`;
+      } else {
+        // disagreement: the measured fusion decides; with no fusion vote, Claude keeps the call
+        direction = fusionDir ?? cv.dir;
+        const chosen = direction === cv.dir ? cv : gv;
+        agreeTxt = `خلاف — حسمه ${fusionDir ? "محرك الاندماج" : "Claude"} لصالح ${chosen.label}`;
+        confidence = Math.min(chosen.conf ?? 55, 55);
+        if (durationBy === "ai" && chosen.candles) candles = chosen.candles;
+        reason = `⚖️ اختلف النموذجان، ${fusionDir ? "وحسم محرك الاندماج" : "ولا تلاقي، فأُخذ رأي Claude"}. Claude: ${cv.reason} | Gemini: ${gv.reason}`;
       }
+    } else if (cv || gv) {
+      const v = (cv ?? gv)!;
+      aiUsed = true; provider = v.model; direction = v.dir; agreeTxt = `نموذج واحد فقط (${v.label})`;
+      if (v.conf) confidence = v.conf;
+      if (durationBy === "ai" && v.candles) candles = v.candles;
+      if (v.reason) reason = `${v.label}: ${v.reason}`;
     }
-  } catch (e: any) { console.warn("[SignalBot] AI:", e?.message?.slice(0, 100)); }
+    R.push({ key: "m_agree", label: "توافق النماذج", value: agreeTxt, lean: 0 });
+  }
   // measured: the strong fusion held slightly better over 3 candles than over 1
   if (durationBy === "ai" && !aiUsed) candles = strength >= 2 ? 3 : 1;
 
@@ -527,6 +572,7 @@ export interface BotStats {
   winRate: number | null; maxLossStreak: number; currentLossStreak: number; breakevenWr: number; payout: number;
   byFrame: { frame: string; trades: number; wins: number; winRate: number | null }[];
   byStrength: { label: string; trades: number; wins: number; winRate: number | null }[];
+  byModels: { label: string; trades: number; wins: number; winRate: number | null }[];
   recent: BotTrade[];
 }
 
@@ -558,6 +604,11 @@ export async function signalStats(userId: number, scope: "today" | "all"): Promi
       const x = list.filter(t => { const s = fusionStrength(t); return s !== null && s >= lo && s <= hi; });
       const w = x.filter(t => t.status === "win").length, l = x.filter(t => t.status === "loss").length;
       return { label, trades: x.length, wins: w, winRate: w + l ? w / (w + l) : null };
+    }),
+    byModels: (["اتفاق", "خلاف", "نموذج واحد", "لا رد"] as const).map(tag => {
+      const x = list.filter(t => (t.readings.find(r => r.key === "m_agree")?.value ?? "").startsWith(tag));
+      const w = x.filter(t => t.status === "win").length, l = x.filter(t => t.status === "loss").length;
+      return { label: tag === "اتفاق" ? "النموذجان متفقان" : tag === "خلاف" ? "النموذجان مختلفان" : tag === "نموذج واحد" ? "نموذج واحد" : "بلا نماذج", trades: x.length, wins: w, winRate: w + l ? w / (w + l) : null };
     }),
     recent: list.slice(-30).reverse(),
   };

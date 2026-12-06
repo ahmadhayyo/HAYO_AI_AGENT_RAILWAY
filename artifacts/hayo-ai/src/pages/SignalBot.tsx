@@ -171,6 +171,25 @@ function SignalTab({ preset }: { preset: Preset }) {
               <div className="rounded-xl bg-black/25 p-2"><div className="text-[10px] text-white/50">{expired ? "انتهت" : "المتبقي"}</div><div className="font-mono text-sm">{mmss(trade.expiryAt - now)}</div></div>
               <div className="rounded-xl bg-black/25 p-2"><div className="text-[10px] text-white/50">ثقة النموذج</div><div className="font-mono text-sm">{trade.confidence}%</div></div>
             </div>
+            {trade.readings.some(x => x.key.startsWith("m_")) && (
+              <div className="relative mt-3 space-y-1.5">
+                <div className="grid grid-cols-2 gap-2">
+                  {["m_claude", "m_gemini"].map(k => {
+                    const r = trade.readings.find(x => x.key === k);
+                    if (!r) return null;
+                    return (
+                      <div key={k} className={`rounded-xl px-2.5 py-1.5 text-[12px] border ${r.lean > 0 ? "border-emerald-400/40 bg-emerald-500/10" : r.lean < 0 ? "border-red-400/40 bg-red-500/10" : "border-white/10 bg-black/20"}`}>
+                        <div className="font-bold">{r.lean > 0 ? "↑ " : r.lean < 0 ? "↓ " : ""}{r.label}</div>
+                        <div className="text-white/65 text-[11px] leading-snug">{r.value}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {(() => { const a = trade.readings.find(x => x.key === "m_agree"); return a ? (
+                  <div className={`text-center text-[12px] font-bold rounded-lg py-1 ${a.value.startsWith("اتفاق") ? "bg-emerald-500/15 text-emerald-200" : a.value.startsWith("خلاف") ? "bg-amber-500/15 text-amber-200" : "bg-white/5 text-white/60"}`}>{a.value}</div>
+                ) : null; })()}
+              </div>
+            )}
             {expired && (
               <div className="relative mt-3 rounded-xl bg-black/30 p-2.5 text-center text-[14px] font-bold">
                 {!settled ? <span className="inline-flex items-center gap-2 text-white/70"><Loader2 className="w-4 h-4 animate-spin" />حساب النتيجة بالسعر الحي…</span>
@@ -367,6 +386,20 @@ function TodayTab() {
           </div>
           {s.trades > 0 && s.trades < 100 && (
             <p className="text-[11px] text-amber-200/80 leading-relaxed">العيّنة صغيرة ({s.trades} صفقة): أي نسبة دون ~100 إشارة مسجّلة لا تكفي للحكم على البوت.</p>
+          )}
+          {(s.byModels ?? []).some((x: any) => x.trades > 0) && (
+            <div className="rounded-2xl border border-sky-400/20 bg-sky-500/[0.05] p-3">
+              <div className="text-[12px] text-white/60 mb-2">Claude + Gemini — هل يرفع اتفاقهما الدقة؟</div>
+              <div className="grid grid-cols-2 gap-2 text-center">
+                {s.byModels.filter((x: any) => x.trades > 0).map((x: any) => (
+                  <div key={x.label} className="rounded-lg bg-black/30 p-2">
+                    <div className="text-[10px] text-white/50">{x.label}</div>
+                    <div className={`font-bold ${x.winRate == null ? "" : x.winRate >= be ? "text-emerald-300" : "text-red-300"}`}>{x.winRate == null ? "—" : `${(x.winRate * 100).toFixed(1)}%`}</div>
+                    <div className="text-[10px] text-white/40">{x.trades} صفقة</div>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
           {(s.byStrength ?? []).some((x: any) => x.trades > 0) && (
             <div className="rounded-2xl border border-violet-400/20 bg-violet-500/[0.05] p-3">
