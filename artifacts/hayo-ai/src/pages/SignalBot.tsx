@@ -467,8 +467,25 @@ export default function SignalBot() {
   const [preset, setPreset] = useState<Preset>(null);
   const title = useMemo(() => (tab === "signal" ? "الإشارة" : tab === "scan" ? "فرص الآن" : "سجل النتائج"), [tab]);
   const pick = (pair: string, frame: string) => { setPreset(p => ({ pair, frame, n: (p?.n ?? 0) + 1 })); setTab("signal"); };
+  // Browser auto-translate (Chrome/Google Translate) rewrites text nodes behind React's back;
+  // the next live update (countdown, result, readings) then crashes with
+  // "NotFoundError: Failed to execute 'insertBefore' on 'Node'". The page is already Arabic,
+  // so translation is switched off while the bot is open (restored on leave).
+  useEffect(() => {
+    const html = document.documentElement;
+    const prevAttr = html.getAttribute("translate");
+    const hadClass = html.classList.contains("notranslate");
+    html.setAttribute("translate", "no"); html.classList.add("notranslate");
+    const meta = document.createElement("meta"); meta.name = "google"; meta.content = "notranslate";
+    document.head.appendChild(meta);
+    return () => {
+      if (prevAttr === null) html.removeAttribute("translate"); else html.setAttribute("translate", prevAttr);
+      if (!hadClass) html.classList.remove("notranslate");
+      meta.remove();
+    };
+  }, []);
   return (
-    <div dir="rtl" className="min-h-[100dvh] bg-[#0b0b0d] text-white flex flex-col">
+    <div dir="rtl" translate="no" className="notranslate min-h-[100dvh] bg-[#0b0b0d] text-white flex flex-col">
       <header className="sticky top-0 z-10 bg-[#0b0b0d]/90 backdrop-blur border-b border-white/5">
         <div className="max-w-md mx-auto h-14 px-4 flex items-center gap-3">
           <Link href="/trading" className="text-white/70 flex items-center gap-1 text-[13px]"><ArrowRight className="w-4 h-4" />رجوع</Link>
