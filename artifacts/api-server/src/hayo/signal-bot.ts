@@ -444,8 +444,16 @@ ${lastBars}`;
           model, label, dir: j.direction, candles: c >= 1 && c <= 7 ? c : null, conf: cf >= 1 && cf <= 100 ? cf : null,
           reason: typeof j.reason === "string" ? j.reason.trim().slice(0, 220) : "",
         };
-      } catch (e: any) { console.warn(`[SignalBot] ${model}:`, e?.message?.slice(0, 100)); return null; }
+      } catch (e: any) {
+        const m = String(e?.message ?? "");
+        console.warn(`[SignalBot] ${model}:`, m.slice(0, 100));
+        aiErr[model] = /401|403|invalid x-api-key|API key not valid|authentication/i.test(m) ? "مفتاح مرفوض (401) — حدّث المفتاح في Railway"
+          : /429|quota|credit/i.test(m) ? "نفدت الحصة/الرصيد"
+          : /timeout/i.test(m) ? "تأخر أكثر من 25 ثانية" : "لم يرد";
+        return null;
+      }
     };
+    const aiErr: Partial<Record<Vote["model"], string>> = {};
     // Gemini only with its OWN key (callProvider would otherwise answer with another model under its name);
     // Flash for seconds frames (speed), Pro for minute frames (depth).
     const gSlot: AIProvider = frameSec < 60 ? "gemini" : "geminiPro";
@@ -458,8 +466,8 @@ ${lastBars}`;
     const vReading = (key: string, label: string, v: Vote | null, missing: string): BotReading =>
       v ? { key, label: v.label, value: `${word(v.dir)}${v.conf ? ` · ثقة ${v.conf}%` : ""}${v.candles && durationBy === "ai" ? ` · ${v.candles} شمعة` : ""}`, lean: v.dir === "HIGHER" ? 1 : -1 }
         : { key, label, value: missing, lean: 0 };
-    R.push(vReading("m_claude", "Claude", cv, "لم يرد"));
-    R.push(vReading("m_gemini", "Gemini", gv, geminiReady ? "لم يرد" : "غير مفعّل — أضف GEMINI_API_KEY في Railway"));
+    R.push(vReading("m_claude", "Claude", cv, aiErr.claude ?? "لم يرد"));
+    R.push(vReading("m_gemini", "Gemini", gv, geminiReady ? (aiErr.gemini ?? "لم يرد") : "غير مفعّل — أضف GEMINI_API_KEY في Railway"));
     let agreeTxt = "لا رد من النماذج — قرار فني";
     if (cv && gv) {
       aiUsed = true; provider = "claude+gemini";

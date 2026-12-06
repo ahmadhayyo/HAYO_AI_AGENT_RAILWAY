@@ -178,12 +178,21 @@ export async function checkOpenAIKeys(): Promise<void> {
  * API_KEY_INVALID / 401 / 403) or out of quota (429) is benched for 10 min and
  * the next key is tried.
  */
-function geminiKeys(): string[] {
-  const primary = process.env.GOOGLE_API_KEY3 || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  return [...new Set([primary, process.env.GEMINI_API_KEY_BACKUP].map(k => (k || "").trim()).filter(Boolean))];
+// EVERY configured Gemini variable is tried in turn (an invalid one is benched), newest-named first:
+// before, GOOGLE_API_KEY3 shadowed GEMINI_API_KEY entirely, so a fresh GEMINI_API_KEY was never used
+// while an old, revoked GOOGLE_API_KEY3 kept answering 401 "API key not valid".
+const GEMINI_VARS = ["GEMINI_API_KEY", "GOOGLE_API_KEY3", "GOOGLE_API_KEY", "GEMINI_API_KEY_BACKUP"] as const;
+function geminiKeyEntries(): { name: string; key: string }[] {
+  const seen = new Set<string>(); const out: { name: string; key: string }[] = [];
+  for (const name of GEMINI_VARS) {
+    const key = (process.env[name] || "").trim();
+    if (key && !seen.has(key)) { seen.add(key); out.push({ name, key }); }
+  }
+  return out;
 }
+function geminiKeys(): string[] { return geminiKeyEntries().map(e => e.key); }
 const geminiBenchedUntil = new Map<string, number>();
-const geminiLabel = (i: number) => (i === 0 ? "GEMINI (primary)" : "GEMINI_API_KEY_BACKUP");
+const geminiLabel = (i: number) => geminiKeyEntries()[i]?.name ?? `GEMINI key #${i + 1}`;
 const geminiKeyProblem = (status: number, text: string) =>
   status === 401 || status === 403 || status === 429 || (status === 400 && /API[_ ]KEY|api key/i.test(text));
 
@@ -352,11 +361,13 @@ export async function callProvider(
         let geminiData: any;
         let geminiOk = false;
         let usedModel = "";
+        let lastStatus = 0, lastMsg = "";
         for (const model of modelsToTry) {
           for (let retry = 0; retry < 2; retry++) {
             try {
               const res = await geminiFetch(model, geminiBody, 60000);
               geminiData = await res.json() as any;
+              lastStatus = res.status; lastMsg = String(geminiData?.error?.message ?? "");
               if (res.status === 503 || res.status === 429) {
                 if (retry === 0) { await new Promise(r => setTimeout(r, 4000)); continue; }
                 break;
@@ -373,7 +384,11 @@ export async function callProvider(
           if (geminiOk) break;
         }
         if (!geminiOk) {
-          throw new Error(`Gemini: خوادم Google مشغولة — حاول بعد قليل`);
+          // say WHY: a rejected key used to be reported as "busy servers"
+          if (geminiKeyProblem(lastStatus, lastMsg) && lastStatus !== 429)
+            throw new Error(`Gemini: مفتاح غير صالح (HTTP ${lastStatus}) — ${lastMsg.slice(0, 80) || "API key not valid"}`);
+          if (lastStatus === 429) throw new Error(`Gemini: نفدت الحصة (HTTP 429 quota)`);
+          throw new Error(`Gemini: خوادم Google مشغولة — حاول بعد قليل${lastStatus ? ` (HTTP ${lastStatus})` : ""}`);
         }
         content = geminiData.candidates?.[0]?.content?.parts?.[0]?.text || "";
         if (usedModel && usedModel !== PROVIDER_CONFIGS[actualProvider].model) {
