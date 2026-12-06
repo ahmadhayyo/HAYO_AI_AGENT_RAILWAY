@@ -4555,9 +4555,11 @@ function StrixPanel(){
   const [health,setHealth]=useState<StrixHealth|null>(null);
   const [checking,setChecking]=useState(false);
   const [target,setTarget]=useState("");
+  const [targetType,setTargetType]=useState<"url"|"domain"|"ip"|"path"|"apispec">("url");
   const [instruction,setInstruction]=useState("");
-  const [model,setModel]=useState("openai/cc/claude-sonnet-4-6");
+  const [model,setModel]=useState("openai/gemini/gemini-3.8-flash");
   const [scanMode,setScanMode]=useState("");
+  const [files,setFiles]=useState<{name:string;dataB64:string;size:number}[]>([]);
   const [scanId,setScanId]=useState<string|null>(null);
   const [status,setStatus]=useState<string>("idle");   // idle|running|done|failed|stopped
   const [logs,setLogs]=useState<string[]>([]);
@@ -4611,6 +4613,7 @@ function StrixPanel(){
       const body:any={target:target.trim(),model};
       if(instruction.trim()) body.instruction=instruction.trim();
       if(scanMode.trim()) body.scanMode=scanMode.trim();
+      if(files.length) body.workspaceFiles=files.map(f=>({name:f.name,dataB64:f.dataB64}));
       const r=await fetch("/api/strix/scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const d=await r.json();
       if(!r.ok){ setStatus("failed"); toast.error(d.error||"فشل بدء الفحص"); setLogs([`[ERROR] ${d.error||r.status}`]); return; }
@@ -4622,6 +4625,30 @@ function StrixPanel(){
     if(!scanId) return;
     try{ await fetch("/api/strix/scan/"+encodeURIComponent(scanId)+"/stop",{method:"POST"}); }catch{}
     esRef.current?.close(); setStatus("stopped"); toast.info("أُوقف الفحص");
+  }
+
+  const TARGET_TYPES=[
+    {id:"url",label:"موقع ويب",icon:Globe,field:"رابط التطبيق",ph:"https://example.com",hint:"فحص ديناميكي حيّ لتطبيق ويب."},
+    {id:"domain",label:"دومين",icon:Network,field:"اسم الدومين",ph:"example.com",hint:"استطلاع نطاق كامل."},
+    {id:"ip",label:"IP",icon:Network,field:"عنوان IP",ph:"203.0.113.10",hint:"فحص مضيف على الشبكة."},
+    {id:"path",label:"كود محلي",icon:FolderOpen,field:"مسار مجلد الكود على جهاز المحرّك",ph:"C:\\myapp  أو  /home/user/app",hint:"مراجعة أمنية لكود المصدر — اكتب المسار على الجهاز الذي يعمل عليه المحرّك (هذا ليس رفعاً)."},
+    {id:"apispec",label:"مواصفات API",icon:FileJson,field:"رابط مواصفات OpenAPI/Swagger",ph:"https://api.example.com/openapi.json",hint:"أو ارفع ملف المواصفات أدناه، ثم اكتب اسمه هنا كهدف."},
+  ] as const;
+  const TT=TARGET_TYPES.find(t=>t.id===targetType)||TARGET_TYPES[0];
+  const PRESETS=[
+    {label:"استطلاع غير مدمّر",text:"Reconnaissance and vulnerability identification only. Do NOT exploit, and do NOT modify, create, or delete any data. Report findings without weaponizing them."},
+    {label:"مصادقة و IDOR",text:"Focus on authentication, authorization, and IDOR vulnerabilities."},
+    {label:"حقن (SQLi/XSS)",text:"Focus on injection vulnerabilities: SQL injection and XSS."},
+    {label:"مراجعة كود شاملة",text:"Perform a thorough source-code security review covering the OWASP Top 10."},
+  ];
+  function onPickFiles(e:React.ChangeEvent<HTMLInputElement>){
+    const list=Array.from(e.target.files||[]); e.target.value="";
+    for(const file of list){
+      if(file.size>15*1024*1024){ toast.error(`${file.name}: أكبر من 15MB`); continue; }
+      const reader=new FileReader();
+      reader.onload=()=>{ const s=String(reader.result||""); const b64=s.slice(s.indexOf(",")+1); setFiles(p=>[...p.filter(x=>x.name!==file.name),{name:file.name,dataB64:b64,size:file.size}]); };
+      reader.readAsDataURL(file);
+    }
   }
 
   const online=!!engine?.online;
@@ -4664,12 +4691,44 @@ function StrixPanel(){
     {/* Scan form */}
     <div className="p-4 rounded-xl bg-muted/10 border border-border/50 space-y-3">
       <div>
-        <label className="text-xs font-semibold text-muted-foreground mb-1 block">الهدف — URL أو مستودع Git أو مسار محلي</label>
-        <input value={target} onChange={e=>setTarget(e.target.value)} disabled={running} placeholder="https://example.com  ·  https://github.com/org/repo  ·  ./path" dir="ltr"
-          className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm font-mono focus:border-orange-500/60 outline-none disabled:opacity-50"/>
+        <label className="text-xs font-semibold text-muted-foreground mb-1 block">نوع الهدف</label>
+        <div className="flex flex-wrap gap-1.5">
+          {TARGET_TYPES.map(t=>(
+            <button key={t.id} type="button" disabled={running} onClick={()=>setTargetType(t.id)}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs border transition ${targetType===t.id?"bg-orange-500/20 border-orange-500/50 text-orange-200":"bg-background border-border/60 text-muted-foreground hover:border-orange-500/30"} disabled:opacity-50`}>
+              <t.icon className="w-3.5 h-3.5"/>{t.label}
+            </button>
+          ))}
+        </div>
       </div>
       <div>
-        <label className="text-xs font-semibold text-muted-foreground mb-1 block">تعليمات إضافية (اختياري)</label>
+        <label className="text-xs font-semibold text-muted-foreground mb-1 block">{TT.field}</label>
+        <input value={target} onChange={e=>setTarget(e.target.value)} disabled={running} placeholder={TT.ph} dir="ltr"
+          className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm font-mono focus:border-orange-500/60 outline-none disabled:opacity-50"/>
+        <div className="text-[10px] text-muted-foreground mt-1">{TT.hint}</div>
+      </div>
+      <div>
+        <label className="text-xs font-semibold text-muted-foreground mb-1 block">ملفات مساعدة (اختياري) — مواصفات API أو قائمة كلمات أو ملاحظات</label>
+        <div className="flex items-center gap-2 flex-wrap">
+          <label className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border cursor-pointer bg-background border-border/60 hover:border-orange-500/40 ${running?"opacity-50 pointer-events-none":""}`}>
+            <Upload className="w-3.5 h-3.5"/>اختر ملفات
+            <input type="file" multiple className="hidden" disabled={running} onChange={onPickFiles}/>
+          </label>
+          {files.length>0&&<span className="text-[10px] text-muted-foreground">{files.length} ملف · {(files.reduce((s,f)=>s+f.size,0)/1024).toFixed(0)} KB</span>}
+        </div>
+        {files.length>0&&<div className="mt-2 flex flex-wrap gap-1.5">
+          {files.map((f,i)=>(<span key={i} className="flex items-center gap-1 px-2 py-0.5 rounded bg-muted/30 border border-border/50 text-[11px]">
+            <FileText className="w-3 h-3 text-orange-300"/><span dir="ltr">{f.name}</span>
+            <button type="button" disabled={running} onClick={()=>setFiles(p=>p.filter((_,j)=>j!==i))} className="hover:text-red-400 disabled:opacity-50"><X className="w-3 h-3"/></button>
+          </span>))}
+        </div>}
+      </div>
+      <div>
+        <label className="text-xs font-semibold text-muted-foreground mb-1 block">تعليمات (اختياري)</label>
+        <div className="flex flex-wrap gap-1.5 mb-1.5">
+          {PRESETS.map(p=>(<button key={p.label} type="button" disabled={running} onClick={()=>setInstruction(p.text)}
+            className="px-2 py-0.5 rounded-full text-[11px] border bg-background border-border/60 text-muted-foreground hover:border-orange-500/40 hover:text-orange-200 disabled:opacity-50">{p.label}</button>))}
+        </div>
         <textarea value={instruction} onChange={e=>setInstruction(e.target.value)} disabled={running} rows={2} placeholder="مثال: ركّز على ثغرات المصادقة و IDOR فقط"
           className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm focus:border-orange-500/60 outline-none resize-y disabled:opacity-50"/>
       </div>
@@ -4680,9 +4739,14 @@ function StrixPanel(){
             className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm font-mono focus:border-orange-500/60 outline-none disabled:opacity-50"/>
         </div>
         <div>
-          <label className="text-xs font-semibold text-muted-foreground mb-1 block">نمط الفحص (اختياري)</label>
-          <input value={scanMode} onChange={e=>setScanMode(e.target.value)} disabled={running} placeholder="lightweight · deep" dir="ltr"
-            className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm font-mono focus:border-orange-500/60 outline-none disabled:opacity-50"/>
+          <label className="text-xs font-semibold text-muted-foreground mb-1 block">عمق الفحص</label>
+          <select value={scanMode} onChange={e=>setScanMode(e.target.value)} disabled={running} dir="ltr"
+            className="w-full px-3 py-2 rounded-lg bg-background border border-border/60 text-sm focus:border-orange-500/60 outline-none disabled:opacity-50">
+            <option value="">افتراضي</option>
+            <option value="quick">quick — سريع</option>
+            <option value="standard">standard — قياسي</option>
+            <option value="deep">deep — عميق</option>
+          </select>
         </div>
       </div>
       <div className="flex items-center gap-2 pt-1">
