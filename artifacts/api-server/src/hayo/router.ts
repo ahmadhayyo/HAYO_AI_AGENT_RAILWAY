@@ -3476,7 +3476,7 @@ const root = document.getElementById('root');`;
       }))
       .mutation(async ({ ctx, input }) => {
         try { return await analyzeSignal(ctx.user.id, input.pair, input.frame as BotFrame, input.durationBy); }
-        catch (e: any) { throw new TRPCError({ code: "BAD_REQUEST", message: e?.message || "تعذّر التحليل" }); }
+        catch (e: any) { console.warn(`[SignalBot] analyze refused ${input.pair} ${input.frame}: ${String(e?.message ?? e).slice(0, 160)}`); throw new TRPCError({ code: "BAD_REQUEST", message: e?.message || "تعذّر التحليل" }); }
       }),
     signalBotTrade: tradingProcedure
       .input(z.object({ id: z.number().int().positive() }))
