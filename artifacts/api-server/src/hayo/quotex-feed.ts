@@ -175,3 +175,7 @@ export function startQuotexFeed(): void {
   started = true;
   void run();
 }
+
+// Connect at server boot when a token is configured (the scanner then has OTC ticks ready, and the
+// connection result shows up in the logs right after a deploy).
+if ((process.env.QUOTEX_SSID || "").trim() && process.env.HAYO_QUOTEX_FEED !== "off") startQuotexFeed();
