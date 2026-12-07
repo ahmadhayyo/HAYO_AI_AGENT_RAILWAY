@@ -752,9 +752,14 @@ export interface SuperSignal {
 }
 
 // Telegram push: the Telegram bot registers a sink at startup; each new SUPER signal is sent to it.
+// Once a sink is registered, the SUPER scanner runs CONTINUOUSLY (see the interval below) so signals
+// keep reaching Telegram around the clock, with no tab open.
 export type SuperSink = (msg: { signal: SuperSignal; text: string }) => void;
 let superSink: SuperSink | null = null;
-export function setSuperSink(fn: SuperSink | null): void { superSink = fn; }
+export function setSuperSink(fn: SuperSink | null): void {
+  const wasActive = !!superSink; superSink = fn;
+  if (fn && !wasActive) console.log("[SUPER] continuous Telegram scanner active — signals will be pushed 24/7");
+}
 function superTelegramText(s: SuperSignal): string {
   const dir = s.direction === "HIGHER" ? "🟢 صاعد (HIGHER)" : "🔴 هابط (LOWER)";
   const frames = s.frames.map(f => `${FRAME_LABEL_AR[f.frame] ?? f.frame} ${f.score > 0 ? "+" : ""}${f.score}`).join(" · ");
@@ -845,8 +850,11 @@ async function superScanOnce(): Promise<void> {
   finally { superState.running = false; }
 }
 
-// Runs while someone has the SUPER tab open (or opened it in the last 10 minutes) — every 20 s.
-setInterval(() => { if (Date.now() - superState.viewersAt < 10 * 60_000) void superScanOnce(); }, 20_000).unref?.();
+// Continuous SUPER scanner, every 20 s. It runs whenever the Telegram sink is active (so signals
+// keep flowing to Telegram 24/7 with NO tab open) OR someone opened the SUPER tab in the last 10 min
+// (for the in-app view when Telegram is not wired). superScanOnce respects the per-pair cooldown, so
+// a pair fires at most once per signal — continuous, never spammy.
+setInterval(() => { if (superSink || Date.now() - superState.viewersAt < 10 * 60_000) void superScanOnce(); }, 20_000).unref?.();
 
 /** SUPER tab payload: live/recent super signals (no win/loss — the owner enters at their own time). */
 export async function superSignals(): Promise<{ signals: (SuperSignal & { expired: boolean })[]; telegram: boolean; state: typeof superState; rule: string }> {

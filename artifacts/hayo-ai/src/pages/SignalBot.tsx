@@ -506,7 +506,7 @@ function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void })
     <div className="space-y-3">
       <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[12px] text-amber-100 leading-relaxed">
         <b>SUPER SIGNALS</b> — تظهر تلقائياً حين يتفق <b>5 فريمات أو أكثر</b> (من 9) على الاتجاه <b>و</b>يكون على أحدها <b>3 من 4</b> من محركات الاندماج الأساسية، مع عرض تأكيد الاستراتيجيات الأربع. الدخول فوراً، والمدة شمعة واحدة من أقصر فريم قوي.
-        <div className="mt-1 flex items-center gap-1 text-amber-200/90">{d?.telegram ? "✈️ تصل الإشارات مباشرة إلى بوت تلغرام." : "✈️ ربط تلغرام غير مفعّل (أضف TELEGRAM_BOT_TOKEN)."}</div>
+        <div className="mt-1 flex items-center gap-1 text-amber-200/90">{d?.telegram ? "✈️ المسح مستمر 24/7 والإشارات تصل إلى بوت تلغرام تلقائياً — حتى لو أغلقت هذه الصفحة." : "✈️ ربط تلغرام غير مفعّل (أضف TELEGRAM_BOT_TOKEN) — المسح يعمل فقط أثناء فتح هذا التبويب."}</div>
         <div className="text-amber-200/60 mt-1">يمسح {d?.state?.scannedPairs ?? "…"} زوجاً مفتوحاً كل 20 ثانية{d?.state?.lastRun ? ` · آخر مسح منذ ${Math.max(0, Math.round((now - d.state.lastRun) / 1000))} ث` : " · يبدأ الآن…"} · بلا حساب ربح/خسارة (تدخل بوقتك).</div>
       </div>
       {q.isLoading && <div className="flex justify-center py-8"><Loader2 className="w-6 h-6 animate-spin text-white/50" /></div>}
