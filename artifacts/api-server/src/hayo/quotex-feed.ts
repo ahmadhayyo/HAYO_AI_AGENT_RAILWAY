@@ -25,8 +25,13 @@ import { createHmac, timingSafeEqual } from "crypto";
 // OTC registry: defaults below + every "*_otc" instrument Quotex lists (registered at runtime from the
 // bridge's instruments list). Exotic OTC pairs (USDCOP, USDPKR, ...) have NO live-market twin, so the
 // bot can only ever price them from Quotex itself.
-const MAJOR_OTC = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD", "AUDCAD", "EURCHF"];
-const EXOTIC_OTC = ["USDCOP", "USDPKR", "USDARS", "USDINR", "USDBDT", "USDBRL", "USDEGP", "USDNGN", "USDMXN", "USDIDR", "USDPHP", "USDTRY", "USDDZD", "USDZAR"];
+// The ACTUAL OTC assets Quotex lists (confirmed by the owner, Dec-2026). Majors + common crosses, then
+// the local-currency exotics. Only these are ever registered — any other *_otc Quotex sends is ignored,
+// so the picker stays clean. (Note Quotex uses BRLUSD_otc, not USDBRL.)
+const MAJOR_OTC = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "USDCAD", "AUDUSD", "NZDUSD", "EURGBP", "EURJPY", "EURCHF", "AUDCAD", "GBPJPY",
+  "GBPNZD", "NZDCAD", "NZDCHF", "NZDJPY", "AUDCHF", "AUDJPY", "AUDNZD", "CADCHF", "CADJPY", "CHFJPY", "EURAUD", "EURCAD", "EURNZD", "GBPAUD", "GBPCAD", "GBPCHF", "BTCUSD"];
+const EXOTIC_OTC = ["USDARS", "USDBDT", "USDCOP", "USDDZD", "USDEGP", "USDIDR", "USDINR", "USDMXN", "USDPKR", "USDZAR", "BRLUSD"];
+const SUPPORTED_OTC = new Set([...MAJOR_OTC, ...EXOTIC_OTC]);
 export const OTC_PAIRS: Record<string, { symbol: string; asset: string; base: string; name?: string; exotic: boolean }> = {};
 const PAIR_OF_ASSET: Record<string, string> = {};
 const otcListeners: ((pair: string, symbol: string) => void)[] = [];
@@ -38,8 +43,9 @@ export function registerOtcAsset(asset: string, name?: string): string | null {
   const pair = a.toUpperCase().replace(/[#.]/g, "");                 // "USDBDT_otc" -> "USDBDT_OTC"
   if (OTC_PAIRS[pair]) { if (name) OTC_PAIRS[pair].name = name; return pair; }
   const base = pair.replace(/_OTC$/, "");
+  if (!SUPPORTED_OTC.has(base)) return null;                          // only the real Quotex OTC list — ignore anything else
   const symbol = /^[A-Z]{6}$/.test(base) ? `${base.slice(0, 3)}/${base.slice(3)} OTC` : `${base} OTC`;
-  OTC_PAIRS[pair] = { symbol, asset: a, base, name, exotic: !MAJOR_OTC.includes(base) };
+  OTC_PAIRS[pair] = { symbol, asset: a, base, name, exotic: EXOTIC_OTC.includes(base) };
   PAIR_OF_ASSET[a.toLowerCase()] = pair;
   for (const cb of otcListeners) cb(pair, symbol);
   return pair;

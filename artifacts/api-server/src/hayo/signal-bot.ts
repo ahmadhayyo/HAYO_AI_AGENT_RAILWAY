@@ -671,7 +671,8 @@ export interface ScanRow {
   votes: { key: string; vote: number; detail: string }[]; price: number | null; decimals: number; barTime: number;
   conf: number; conviction: number; confVotes: { key: string; vote: number; detail: string }[]; flat: boolean;
 }
-export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number; fxClosed: boolean; warmingUp: number }
+export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number; fxClosed: boolean; warmingUp: number; market: MarketFilter }
+export type MarketFilter = "all" | "live" | "otc";
 const scanCache = new Map<string, ScanResult>();
 
 /** Closed bars of a frame for one pair (seconds frames from live ticks). */
@@ -690,15 +691,18 @@ async function frameBars(pair: string, frame: BotFrame): Promise<Bar[]> {
  * Scan all live pairs on one frame. The result is cached until the frame's next
  * candle closes (and at least 10 s), so many viewers do not multiply feed calls.
  */
-export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
+export async function scanOpportunities(frame: BotFrame, market: MarketFilter = "all"): Promise<ScanResult> {
   if (!BOT_FRAMES[frame]) throw new Error("فريم غير مدعوم");
   const fxClosed = !isFxMarketOpen();                           // weekend: scan the crypto pairs only
   startLiveFeed(); startQuotexFeed();
   const sec = BOT_FRAMES[frame], now = Date.now();
-  const hit = scanCache.get(frame);
+  const cacheKey = `${frame}|${market}`;
+  const hit = scanCache.get(cacheKey);
   if (hit && Math.floor(hit.at / (sec * 1000)) === Math.floor(now / (sec * 1000)) && now - hit.at < Math.max(10_000, sec * 1000)) return hit;
   let errors = 0, warming = 0;
-  const rows = await Promise.all(Object.keys(BOT_PAIRS).filter(p => (isOtc(p) ? otcLive() && otcAssetOpen(p) : !fxClosed || CRYPTO_PAIRS.has(p))).map(async (pair): Promise<ScanRow | null> => {
+  // market filter: "live" = live + crypto only, "otc" = Quotex OTC only, "all" = both (scopes the scan = faster)
+  const inMarket = (p: string) => (market === "otc" ? isOtc(p) : market === "live" ? !isOtc(p) : true);
+  const rows = await Promise.all(Object.keys(BOT_PAIRS).filter(p => inMarket(p) && (isOtc(p) ? otcLive() && otcAssetOpen(p) : !fxClosed || CRYPTO_PAIRS.has(p))).map(async (pair): Promise<ScanRow | null> => {
     try {
       const bars = await frameBars(pair, frame);
       if (bars.length < 60) { errors++; if (sec < 60 && bars.length > 0) warming++; return null; }
@@ -716,10 +720,10 @@ export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
     } catch { errors++; return null; }
   }));
   const out: ScanResult = {
-    frame, at: now, strongMin: 2, errors, fxClosed, warmingUp: warming,
+    frame, at: now, strongMin: 2, errors, fxClosed, warmingUp: warming, market,
     rows: rows.filter((r): r is ScanRow => !!r).sort((a, b) => b.conviction - a.conviction || Math.abs(b.score) - Math.abs(a.score) || a.pair.localeCompare(b.pair)),
   };
-  scanCache.set(frame, out);
+  scanCache.set(cacheKey, out);
   return out;
 }
 
@@ -856,12 +860,14 @@ async function superScanOnce(): Promise<void> {
 // a pair fires at most once per signal — continuous, never spammy.
 setInterval(() => { if (superSink || Date.now() - superState.viewersAt < 10 * 60_000) void superScanOnce(); }, 20_000).unref?.();
 
-/** SUPER tab payload: live/recent super signals (no win/loss — the owner enters at their own time). */
-export async function superSignals(): Promise<{ signals: (SuperSignal & { expired: boolean })[]; telegram: boolean; state: typeof superState; rule: string }> {
+/** SUPER tab payload: live/recent super signals (no win/loss — the owner enters at their own time).
+ *  `market` scopes the displayed list (live / otc / all); the background scanner always covers all. */
+export async function superSignals(market: MarketFilter = "all"): Promise<{ signals: (SuperSignal & { expired: boolean })[]; telegram: boolean; state: typeof superState; rule: string; market: MarketFilter }> {
   const first = superState.viewersAt === 0 || Date.now() - superState.viewersAt > 10 * 60_000;
   superState.viewersAt = Date.now();
   if (first) void superScanOnce();
   const now = Date.now();
-  const signals = superRecent.slice(0, 25).map(s => ({ ...s, expired: now >= s.expiryAt }));
-  return { signals, telegram: !!superSink, state: { ...superState }, rule: `${SUPER_MIN_FRAMES}+ فريمات متفقة + ${SUPER_MIN_FUSION}/4 اندماج أساسي${superSink ? " → تلغرام" : ""}` };
+  const inMarket = (p: string) => (market === "otc" ? isOtc(p) : market === "live" ? !isOtc(p) : true);
+  const signals = superRecent.filter(s => inMarket(s.pair)).slice(0, 25).map(s => ({ ...s, expired: now >= s.expiryAt }));
+  return { signals, telegram: !!superSink, state: { ...superState }, market, rule: `${SUPER_MIN_FRAMES}+ فريمات متفقة + ${SUPER_MIN_FUSION}/4 اندماج أساسي${superSink ? " → تلغرام" : ""}` };
 }

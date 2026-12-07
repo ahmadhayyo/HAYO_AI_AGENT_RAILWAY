@@ -32,6 +32,21 @@ const PLACEHOLDER: { key: string; label: string }[] = [
 ];
 const FRAME_LABEL: Record<string, string> = { "5s": "5 ث", "10s": "10 ث", "15s": "15 ث", "30s": "30 ث", "1m": "1 د", "2m": "2 د", "3m": "3 د", "5m": "5 د", "15m": "15 د" };
 
+type Market = "all" | "live" | "otc";
+const MARKETS: readonly [Market, string][] = [["all", "الكل"], ["live", "حي"], ["otc", "OTC"]];
+function MarketToggle({ value, onChange }: { value: Market; onChange: (m: Market) => void }) {
+  return (
+    <div className="flex gap-1.5">
+      {MARKETS.map(([k, label]) => (
+        <button key={k} onClick={() => onChange(k)}
+          className={`flex-1 h-9 rounded-xl text-[13px] border ${value === k ? (k === "otc" ? "border-fuchsia-400/70 text-fuchsia-300 bg-fuchsia-500/10 font-bold" : "border-orange-400/70 text-orange-300 bg-orange-500/10 font-bold") : "border-white/10 text-white/60"}`}>
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 const fmtDur = (s: number) => (s < 60 ? `${s} ثانية` : s % 60 === 0 ? `${s / 60} دقيقة` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} د`);
 const mmss = (ms: number) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
@@ -369,7 +384,8 @@ const CONF_SHORT: Record<string, string> = { c_bb: "بولينجر", c_div: "د�
 /** Opportunities now: the fusion engines over every live pair; tap one to analyse it. */
 function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) {
   const [frame, setFrame] = useState("1m");
-  const q = trpc.tradingAnalysis.signalBotScan.useQuery({ frame }, { refetchInterval: 15_000, retry: false });
+  const [market, setMarket] = useState<Market>("all");
+  const q = trpc.tradingAnalysis.signalBotScan.useQuery({ frame, market }, { refetchInterval: 15_000, retry: false });
   const d = q.data as any;
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
@@ -423,6 +439,7 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
   };
   return (
     <div className="space-y-3">
+      <MarketToggle value={market} onChange={setMarket} />
       <div className="flex flex-wrap gap-1.5">
         {Object.keys(FRAME_LABEL).map(f => (
           <button key={f} onClick={() => setFrame(f)}
@@ -432,10 +449,11 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
         ))}
       </div>
       <div className="flex items-center justify-between text-[11px] text-white/45">
-        <span className="inline-flex items-center gap-1"><Radio className="w-3 h-3 text-emerald-400" />مسح {d?.rows?.length ?? "…"} زوجاً حياً · يتحدّث كل 15 ث</span>
+        <span className="inline-flex items-center gap-1"><Radio className="w-3 h-3 text-emerald-400" />مسح {d?.rows?.length ?? "…"} زوجاً ({market === "otc" ? "OTC" : market === "live" ? "حي" : "الكل"}) · يتحدّث كل 15 ث</span>
         <span>{d?.at ? `منذ ${Math.max(0, Math.round((now - d.at) / 1000))} ث` : ""}</span>
       </div>
-      {d?.fxClosed && <div className="rounded-2xl border border-sky-400/30 bg-sky-500/10 p-2.5 text-[12px] text-sky-200">الفوركس مغلق — الماسح يعرض العملات الرقمية فقط (BTC وETH تتداول 24/7).</div>}
+      {market === "otc" && d && (d.rows?.length ?? 0) === 0 && <div className="rounded-2xl border border-fuchsia-400/30 bg-fuchsia-500/10 p-2.5 text-[12px] text-fuchsia-200">لا أزواج OTC الآن — افتح صفحة Quotex (الجسر) ليصل بثّ الأسعار.</div>}
+      {market !== "otc" && d?.fxClosed && <div className="rounded-2xl border border-sky-400/30 bg-sky-500/10 p-2.5 text-[12px] text-sky-200">الفوركس مغلق — الماسح يعرض العملات الرقمية فقط (BTC وETH تتداول 24/7).</div>}
       {d?.warmingUp > 0 && <div className="rounded-2xl border border-violet-400/30 bg-violet-500/10 p-2.5 text-[12px] text-violet-200">يجمع الأسعار اللحظية لـ{d.warmingUp} زوجاً — محركات الاندماج تحتاج 60 شمعة: نحو {Math.round(({ "5s": 5, "15s": 15, "30s": 30 } as Record<string, number>)[frame] ?? 5)} دقيقة بعد إعادة تشغيل الخادم.</div>}
       {q.error && <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[13px] text-amber-200">{q.error.message}</div>}
       {q.isLoading && <div className="flex justify-center py-10"><Loader2 className="w-6 h-6 animate-spin text-white/50" /></div>}
@@ -463,7 +481,8 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
 
 /** SUPER SIGNALS: >= 5 frames agree + >= 3/4 fusion engines on one of them — scanned every 20 s, journaled. */
 function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void }) {
-  const q = trpc.tradingAnalysis.signalBotSuper.useQuery(undefined, { refetchInterval: 5000 });
+  const [market, setMarket] = useState<Market>("all");
+  const q = trpc.tradingAnalysis.signalBotSuper.useQuery({ market }, { refetchInterval: 5000 });
   const d = q.data as any;
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 500); return () => clearInterval(t); }, []);
@@ -504,6 +523,7 @@ function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void })
   };
   return (
     <div className="space-y-3">
+      <MarketToggle value={market} onChange={setMarket} />
       <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[12px] text-amber-100 leading-relaxed">
         <b>SUPER SIGNALS</b> — تظهر تلقائياً حين يتفق <b>5 فريمات أو أكثر</b> (من 9) على الاتجاه <b>و</b>يكون على أحدها <b>3 من 4</b> من محركات الاندماج الأساسية، مع عرض تأكيد الاستراتيجيات الأربع. الدخول فوراً، والمدة شمعة واحدة من أقصر فريم قوي.
         <div className="mt-1 flex items-center gap-1 text-amber-200/90">{d?.telegram ? "✈️ المسح مستمر 24/7 والإشارات تصل إلى بوت تلغرام تلقائياً — حتى لو أغلقت هذه الصفحة." : "✈️ ربط تلغرام غير مفعّل (أضف TELEGRAM_BOT_TOKEN) — المسح يعمل فقط أثناء فتح هذا التبويب."}</div>

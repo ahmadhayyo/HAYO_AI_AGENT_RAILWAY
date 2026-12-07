@@ -3482,12 +3482,14 @@ const root = document.getElementById('root');`;
       .input(z.object({ id: z.number().int().positive() }))
       .query(async ({ ctx, input }) => getSignalTrade(ctx.user.id, input.id)),
     signalBotScan: tradingProcedure
-      .input(z.object({ frame: z.enum(Object.keys(BOT_FRAMES) as [string, ...string[]]) }))
+      .input(z.object({ frame: z.enum(Object.keys(BOT_FRAMES) as [string, ...string[]]), market: z.enum(["all", "live", "otc"]).default("all") }))
       .query(async ({ input }) => {
-        try { return await scanOpportunities(input.frame as BotFrame); }
+        try { return await scanOpportunities(input.frame as BotFrame, input.market); }
         catch (e: any) { throw new TRPCError({ code: "BAD_REQUEST", message: e?.message || "تعذّر المسح" }); }
       }),
-    signalBotSuper: tradingProcedure.query(async () => superSignals()),
+    signalBotSuper: tradingProcedure
+      .input(z.object({ market: z.enum(["all", "live", "otc"]).default("all") }).optional())
+      .query(async ({ input }) => superSignals(input?.market ?? "all")),
     signalBotLog: tradingProcedure
       .input(z.object({ scope: z.enum(["today", "all"]).default("today") }))
       .query(async ({ ctx, input }) => signalLog(ctx.user.id, input.scope)),
