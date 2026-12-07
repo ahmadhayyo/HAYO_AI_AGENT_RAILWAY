@@ -24,8 +24,7 @@ if(s.includes("authorization/reject")){console.warn("HAYO: Quotex rejected the s
 const i=s.search(/[\\[{]/);if(i<0)return;let d;try{d=JSON.parse(s.slice(i))}catch(_){return}
 if(Array.isArray(d)&&typeof d[0]=="string"&&Array.isArray(d[1])&&Array.isArray(d[1][0]))d=d[1];
 if(Array.isArray(d)&&Array.isArray(d[0])&&typeof d[0][0]=="string"){for(const r of d)q.push([r[0],r[1],r[2]]);if(Date.now()-last>800)flush();return}
-if(Array.isArray(d)&&Array.isArray(d[0])&&typeof d[0][1]=="string"&&d[0].length>14){const L=d.filter(r=>Array.isArray(r)&&/_otc$/i.test(r[1]||""));post({instruments:L.map(r=>[r[1],!!r[14],String(r[2]||"").replace(/
-/g," ")])});let k=0;for(const r of L)if(r[14]&&!S.has(r[1])){S.add(r[1]);sub(r[1]);histOne(r[1],k++)}return}
+if(Array.isArray(d)&&Array.isArray(d[0])&&typeof d[0][1]=="string"&&d[0].length>14){const L=d.filter(r=>Array.isArray(r)&&/_otc$/i.test(r[1]||""));post({instruments:L.map(r=>[r[1],!!r[14],String(r[2]||"").replace(/\s+/g," ")])});let k=0;for(const r of L)if(r[14]&&!S.has(r[1])){S.add(r[1]);sub(r[1]);histOne(r[1],k++)}return}
 const o=Array.isArray(d)&&typeof d[0]=="string"?d[1]:Array.isArray(d)&&d.length===1?d[0]:d;
 if(o&&o.asset&&(o.data||o.candles))post({candles:{asset:o.asset,period:o.period||hp[o.index]||60,data:o.data||o.candles}})};
 ws.onclose=()=>setTimeout(go,3e3)}
@@ -37,7 +36,7 @@ export function userScript(origin: string, token: string, assets: string[]): str
   return `// ==UserScript==
 // @name         HAYO OTC Bridge
 // @namespace    hayo-ai
-// @version      1.1
+// @version      1.2
 // @updateURL    ${origin}/api/otc/u/${token}/hayo-otc.user.js
 // @downloadURL  ${origin}/api/otc/u/${token}/hayo-otc.user.js
 // @description  Sends Quotex OTC prices to your HAYO signal bot (read-only) and opens the bot inside Quotex.
