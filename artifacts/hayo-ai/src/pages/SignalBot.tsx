@@ -382,9 +382,8 @@ const VOTE_SHORT: Record<string, string> = { f_ribbon: "متوسطات", f_cross
 const CONF_SHORT: Record<string, string> = { c_bb: "بولينجر", c_div: "دايفرجنس", c_rej: "ذيل رفض", c_run: "إرهاق" };
 
 /** Opportunities now: the fusion engines over every live pair; tap one to analyse it. */
-function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) {
+function ScanTab({ onPick, market, setMarket }: { onPick: (pair: string, frame: string) => void; market: Market; setMarket: (m: Market) => void }) {
   const [frame, setFrame] = useState("1m");
-  const [market, setMarket] = useState<Market>("all");
   const q = trpc.tradingAnalysis.signalBotScan.useQuery({ frame, market }, { refetchInterval: 15_000, retry: false });
   const d = q.data as any;
   const [now, setNow] = useState(Date.now());
@@ -480,8 +479,7 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
 }
 
 /** SUPER SIGNALS: >= 5 frames agree + >= 3/4 fusion engines on one of them — scanned every 20 s, journaled. */
-function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void }) {
-  const [market, setMarket] = useState<Market>("all");
+function SuperTab({ onPick, market, setMarket }: { onPick: (pair: string, frame: string) => void; market: Market; setMarket: (m: Market) => void }) {
   const q = trpc.tradingAnalysis.signalBotSuper.useQuery({ market }, { refetchInterval: 5000 });
   const d = q.data as any;
   const [now, setNow] = useState(Date.now());
@@ -588,6 +586,9 @@ function TodayTab() {
 export default function SignalBot() {
   const [tab, setTab] = useState<"signal" | "super" | "scan" | "today">("signal");
   const [preset, setPreset] = useState<Preset>(null);
+  // shared across SUPER + فرص الآن so switching tabs keeps your choice (persisted per device)
+  const [market, setMarket] = useState<Market>(() => { try { return (localStorage.getItem("hayo_bot_market") as Market) || "all"; } catch { return "all"; } });
+  useEffect(() => { try { localStorage.setItem("hayo_bot_market", market); } catch { /* ignore */ } }, [market]);
   const title = useMemo(() => (tab === "signal" ? "الإشارة" : tab === "super" ? "SUPER SIGNALS" : tab === "scan" ? "فرص الآن" : "سجل الإشارات"), [tab]);
   const pick = (pair: string, frame: string) => { setPreset(p => ({ pair, frame, n: (p?.n ?? 0) + 1 })); setTab("signal"); };
   // Browser auto-translate (Chrome/Google Translate) rewrites text nodes behind React's back;
@@ -623,8 +624,8 @@ export default function SignalBot() {
         <h1 className="text-2xl font-black mb-3">{title}</h1>
         {/* SignalTab stays mounted so a running countdown survives a tab switch */}
         <div className={tab === "signal" ? "" : "hidden"}><SignalTab preset={preset} /></div>
-        {tab === "scan" && <ScanTab onPick={pick} />}
-        {tab === "super" && <SuperTab onPick={pick} />}
+        {tab === "scan" && <ScanTab onPick={pick} market={market} setMarket={setMarket} />}
+        {tab === "super" && <SuperTab onPick={pick} market={market} setMarket={setMarket} />}
         {tab === "today" && <TodayTab />}
       </main>
       <nav className="fixed bottom-0 inset-x-0 bg-[#0b0b0d]/95 backdrop-blur border-t border-white/5" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
