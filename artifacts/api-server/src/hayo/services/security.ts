@@ -89,10 +89,16 @@ export function detectBot(userAgent: string): { isBot: boolean; isMalicious: boo
 }
 
 // ─── Security Headers Middleware ─────────────────────────────────
+// The signal-bot page may be framed by the owner's Quotex tab (the OTC userscript opens the bot as a
+// panel inside Quotex so the page stays in the foreground on mobile). ONLY this route, ONLY these
+// broker hosts; every other page keeps frame-ancestors 'self' + X-Frame-Options SAMEORIGIN.
+const BOT_FRAME_ANCESTORS = "'self' https://quotex.com https://*.quotex.com https://qxbroker.com https://*.qxbroker.com https://market-qx.pro https://*.market-qx.pro";
+const isBotPage = (req: any) => /^\/trading\/bot\/?$/.test(String(req.path || ""));
+
 export function securityHeaders(req: any, res: any, next: any) {
   // Prevent XSS
   res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  if (!isBotPage(req)) res.setHeader("X-Frame-Options", "SAMEORIGIN");   // (CSP frame-ancestors governs the bot page)
   res.setHeader("X-XSS-Protection", "1; mode=block");
 
   // Referrer policy
@@ -120,7 +126,7 @@ export function securityHeaders(req: any, res: any, next: any) {
       // Allow embedding the TradingView chart widget (iframe). Without an explicit
       // frame-src it falls back to default-src 'self' and the chart is blocked.
       "frame-src 'self' https://www.tradingview.com https://s.tradingview.com https://*.tradingview.com",
-      "frame-ancestors 'self'",
+      `frame-ancestors ${isBotPage(req) ? BOT_FRAME_ANCESTORS : "'self'"}`,
       "object-src 'none'",
       "base-uri 'self'",
       "form-action 'self'",

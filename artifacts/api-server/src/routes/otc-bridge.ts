@@ -8,7 +8,8 @@
  */
 import { Router, type IRouter } from "express";
 import express from "express";
-import { bridgeIngest, verifyBridgeToken } from "../hayo/quotex-feed";
+import { bridgeIngest, verifyBridgeToken, OTC_PAIRS } from "../hayo/quotex-feed";
+import { bridgeScript, userScript } from "../hayo/otc-bridge-script";
 
 const router: IRouter = Router();
 
@@ -19,6 +20,27 @@ router.post("/otc/ingest/:token", express.text({ type: "*/*", limit: "2mb" }), (
   if (typeof body === "string") { try { body = JSON.parse(body); } catch { res.status(400).end(); return; } }
   const r = bridgeIngest(body);
   res.json({ ok: true, ...r });
+});
+
+const originOf = (req: any) => `${String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0]}://${req.get("host")}`;
+const assetsList = () => Object.values(OTC_PAIRS).map(p => p.asset);
+
+// copy-paste script (DevTools console)
+router.get("/otc/script/:token", (req, res) => {
+  const token = String(req.params.token);
+  if (!verifyBridgeToken(token)) { res.status(403).end(); return; }
+  res.setHeader("Content-Type", "text/javascript; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.send(bridgeScript(originOf(req), token, assetsList()));
+});
+
+// auto-running userscript — the URL ends in .user.js so Tampermonkey offers a one-tap install
+router.get("/otc/u/:token/hayo-otc.user.js", (req, res) => {
+  const token = String(req.params.token);
+  if (!verifyBridgeToken(token)) { res.status(403).end(); return; }
+  res.setHeader("Content-Type", "text/javascript; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.send(userScript(originOf(req), token, assetsList()));
 });
 
 router.get("/otc/relay/:token", (req, res) => {

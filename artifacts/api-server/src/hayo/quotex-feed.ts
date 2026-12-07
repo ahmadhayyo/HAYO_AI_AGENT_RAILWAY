@@ -260,4 +260,3 @@ export function startQuotexFeed(): void {
 // connection result shows up in the logs right after a deploy).
 if ((process.env.QUOTEX_SSID || "").trim() && process.env.HAYO_QUOTEX_FEED !== "off") startQuotexFeed();
 
-import "./quotex-cloud-probe";   // one-off feasibility log at boot (see file header)
