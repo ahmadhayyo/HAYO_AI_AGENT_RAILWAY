@@ -9,11 +9,23 @@
 import { Router, type IRouter } from "express";
 import express from "express";
 import { bridgeIngest, verifyBridgeToken, OTC_PAIRS } from "../hayo/quotex-feed";
+
+// The Quotex page reads our reply (the "want" list), so allow those origins. text/plain POST is a CORS
+// "simple request": no preflight. The token in the path is still the only authorisation.
+const QX_ORIGIN = /^https:\/\/([a-z0-9-]+\.)*(quotex\.com|qxbroker\.com|market-qx\.pro)$/i;
+const allowQuotex = (req: any, res: any) => {
+  const o = String(req.headers.origin || "");
+  if (QX_ORIGIN.test(o)) { res.setHeader("Access-Control-Allow-Origin", o); res.setHeader("Vary", "Origin"); }
+};
 import { bridgeScript, userScript } from "../hayo/otc-bridge-script";
 
 const router: IRouter = Router();
 
+router.options("/otc/ingest/:token", (req, res) => {
+  allowQuotex(req, res); res.setHeader("Access-Control-Allow-Methods", "POST"); res.setHeader("Access-Control-Allow-Headers", "Content-Type"); res.status(204).end();
+});
 router.post("/otc/ingest/:token", express.text({ type: "*/*", limit: "2mb" }), (req, res) => {
+  allowQuotex(req, res);
   const user = verifyBridgeToken(String(req.params.token));
   if (!user) { res.status(403).end(); return; }
   let body: any = req.body;

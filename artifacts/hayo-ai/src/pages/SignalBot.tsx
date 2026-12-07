@@ -110,6 +110,8 @@ function SignalTab({ preset }: { preset: Preset }) {
   const isOtcPair = pair.endsWith("_OTC");
   const otc = (meta.data as any)?.otc as { configured: boolean; status: string; lastError: string } | undefined;
   const otcLive = otc?.status === "authorized";
+  // opened as the panel inside the Quotex page (userscript): the bridge is already installed there
+  const inQx = useMemo(() => { try { return window.self !== window.top || /[?&]inqx=1/.test(window.location.search); } catch { return true; } }, []);
   const closed = (fxClosed && !crypto.includes(pair) && !isOtcPair) || (isOtcPair && !otcLive);
   // weekend: start on a crypto pair so the bot can be used right away
   useEffect(() => { if (fxClosed && !crypto.includes(pair)) setPair("BTCUSD"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [fxClosed]);
@@ -119,7 +121,13 @@ function SignalTab({ preset }: { preset: Preset }) {
 
   return (
     <div className="space-y-3">
-      {isOtcPair && !otcLive && (
+      {isOtcPair && !otcLive && inQx && (
+        <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[12px] text-amber-100 leading-relaxed flex items-center gap-2">
+          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+          <div>يعيد الاتصال بصفحة Quotex تلقائياً… أبقِ الشاشة مضاءة وصفحة Quotex في الواجهة. لا حاجة لإعادة التثبيت.</div>
+        </div>
+      )}
+      {isOtcPair && !otcLive && !inQx && (
         <div className="rounded-2xl border border-fuchsia-400/30 bg-fuchsia-500/10 p-3 text-[12px] text-fuchsia-100 leading-relaxed space-y-2">
           <div className="font-bold text-[13px]">ربط أزواج OTC (Quotex)</div>
           <div>Quotex تقبل المتصفح فقط، لذلك يرسل متصفحك أسعار OTC إلى البوت. اختر طريقة:</div>

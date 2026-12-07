@@ -15,7 +15,7 @@ import { db } from "@workspace/db";
 import { sql } from "drizzle-orm";
 import { fetchOhlcFallback, dropFormingCandle, isFxMarketOpen, fetchRealtimePrice } from "./market-data";
 import { startLiveFeed, liveTick, recentTicks, tickAt } from "./live-feed";
-import { OTC_PAIRS, quotexCandles, startQuotexFeed, quotexStatus, onOtcRegistered, otcAssetOpen } from "./quotex-feed";
+import { OTC_PAIRS, quotexCandles, startQuotexFeed, quotexStatus, onOtcRegistered, otcAssetOpen, otcEnsure, otcPairsState } from "./quotex-feed";
 import { computeMarketReading, type MarketReading } from "./market-reading";
 import { callProvider, hasNativeKey, type AIProvider } from "./providers";
 
@@ -327,7 +327,16 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   if (!frameSec) throw new Error("فريم غير مدعوم");
   startQuotexFeed();
   if (isOtc(pair) && !otcLive()) throw new Error(quotexStatus().configured ? `أزواج OTC غير متصلة الآن (Quotex: ${quotexStatus().status}${quotexStatus().lastError ? " — " + quotexStatus().lastError : ""})` : "أزواج OTC غير مفعّلة — أضف QUOTEX_SSID (رمز جلسة حساب Quotex التجريبي) في Railway");
-  if (isOtc(pair) && !otcAssetOpen(pair)) throw new Error(`${symbol} مغلق في Quotex الآن (لا أسعار منه أو تعرضه Quotex كمغلق) — لا إشارة على زوج مغلق`);
+  if (isOtc(pair)) {
+    // ask the Quotex page for this pair now (follow + seconds history) and wait briefly for its data
+    await otcEnsure(pair, frameSec < 60 ? frameSec : 0, frameSec < 60 ? 60 : 0);
+    if (!otcAssetOpen(pair)) {
+      const listed = otcPairsState().find(x => x.id === pair);
+      throw new Error(listed && listed.flag === false
+        ? `${symbol} مغلق في Quotex الآن — لا إشارة على زوج مغلق`
+        : `لا تصل أسعار ${symbol} من صفحة Quotex الآن — أبقِ صفحة Quotex مفتوحة وجرّب بعد ثوانٍ`);
+    }
+  }
   if (!pairOpen(pair)) throw new Error("سوق الفوركس مغلق الآن (عطلة نهاية الأسبوع) — يعمل من الأحد 21:00 إلى الجمعة 21:00 UTC. BTC/USD وETH/USD متاحان الآن 24/7");
   startLiveFeed();
   const nowSec = Math.floor(Date.now() / 1000);
@@ -467,7 +476,12 @@ ${lastBars}`;
         ]);
         const m = String(res.content || "").match(/\{[\s\S]*\}/);
         if (!m) return null;
-        const j = JSON.parse(m[0]);
+        let j: any;
+        try { j = JSON.parse(m[0]); }
+        catch {                                                   // model emitted a broken \u escape / control char: repair once
+          try { j = JSON.parse(m[0].replace(/\\u(?![0-9a-fA-F]{4})/g, "\\\\u").replace(/[\u0000-\u001f]+/g, " ")); }
+          catch { const d = m[0].match(/"direction"\s*:\s*"(HIGHER|LOWER)"/); if (!d) return null; j = { direction: d[1] }; }
+        }
         if (j.direction !== "HIGHER" && j.direction !== "LOWER") return null;
         const c = Math.round(Number(j.candles)), cf = Math.round(Number(j.confidence));
         return {
