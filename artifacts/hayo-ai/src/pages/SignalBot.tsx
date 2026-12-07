@@ -30,7 +30,7 @@ const PLACEHOLDER: { key: string; label: string }[] = [
   { key: "momentum", label: "الزخم" }, { key: "session", label: "الجلسة" }, { key: "ema", label: "EMA 50/200" },
   { key: "atLevel", label: "السعر عند مستوى" }, { key: "rsi", label: "RSI" },
 ];
-const FRAME_LABEL: Record<string, string> = { "5s": "5 ث", "15s": "15 ث", "30s": "30 ث", "1m": "1 د", "2m": "2 د", "3m": "3 د", "5m": "5 د", "15m": "15 د" };
+const FRAME_LABEL: Record<string, string> = { "5s": "5 ث", "10s": "10 ث", "15s": "15 ث", "30s": "30 ث", "1m": "1 د", "2m": "2 د", "3m": "3 د", "5m": "5 د", "15m": "15 د" };
 
 const fmtDur = (s: number) => (s < 60 ? `${s} ثانية` : s % 60 === 0 ? `${s / 60} دقيقة` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} د`);
 const mmss = (ms: number) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
@@ -182,9 +182,15 @@ function SignalTab({ preset }: { preset: Preset }) {
             <optgroup label="أسواق حية">
               {(meta.data?.pairs ?? [{ id: "EURUSD", label: "EUR/USD" }]).filter((p: any) => !p.id.endsWith("_OTC")).map((p: any) => <option key={p.id} value={p.id}>{p.label}</option>)}
             </optgroup>
-            <optgroup label={`OTC · Quotex${otcLive ? "" : " (غير متصل)"}`}>
-              {(meta.data?.pairs ?? []).filter((p: any) => p.id.endsWith("_OTC")).map((p: any) => <option key={p.id} value={p.id}>{p.label}</option>)}
-            </optgroup>
+            {(["major", "exotic"] as const).map(kind => {
+              const st: any[] = ((otc as any)?.state ?? []).filter((x: any) => (kind === "exotic") === !!x.exotic)
+                .sort((a: any, b: any) => Number(b.open) - Number(a.open) || a.label.localeCompare(b.label));
+              return (
+                <optgroup key={kind} label={`${kind === "exotic" ? "OTC نادر (بلا شبيه في السوق الحي)" : "OTC · Quotex"}${otcLive ? "" : " — غير متصل"}`}>
+                  {st.map((x: any) => <option key={x.id} value={x.id}>{x.label}{x.open ? "" : " — مغلق"}</option>)}
+                </optgroup>
+              );
+            })}
           </select>
           {isOtcPair
             ? <span className="text-[11px] px-2 py-0.5 rounded-full bg-fuchsia-500/15 text-fuchsia-300">OTC · Quotex</span>
@@ -418,6 +424,73 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
   );
 }
 
+/** SUPER SIGNALS: >= 5 frames agree + >= 3/4 fusion engines on one of them — scanned every 20 s, journaled. */
+function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void }) {
+  const q = trpc.tradingAnalysis.signalBotSuper.useQuery(undefined, { refetchInterval: 5000 });
+  const d = q.data as any;
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 500); return () => clearInterval(t); }, []);
+  const [seen, setSeen] = useState<Set<number>>(new Set());
+  useEffect(() => {
+    const ids: number[] = (d?.signals ?? []).map((x: any) => x.tradeId);
+    const fresh = ids.filter(i => !seen.has(i));
+    if (fresh.length && seen.size > 0) { try { navigator.vibrate?.([200, 100, 200]); } catch { /* no vibration */ } }
+    if (fresh.length) setSeen(new Set([...seen, ...ids]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [d?.signals?.length, d?.signals?.[0]?.tradeId]);
+  const st = d?.stats; const be = st?.breakevenWr ?? 0.5405;
+  const live = (d?.signals ?? []).filter((x: any) => x.status === "open" && x.expiryAt > now);
+  const done = (d?.signals ?? []).filter((x: any) => !(x.status === "open" && x.expiryAt > now));
+  const Card = ({ x }: { x: any }) => {
+    const up = x.direction === "HIGHER"; const left = x.expiryAt - now;
+    return (
+      <div className={`rounded-2xl border p-3 space-y-2 ${up ? "border-emerald-400/50 bg-emerald-500/10" : "border-red-400/50 bg-red-500/10"}`}>
+        <div className="flex items-center gap-2">
+          <span className={`text-[11px] font-black px-2 py-0.5 rounded-lg ${up ? "bg-emerald-500 text-black" : "bg-red-500 text-black"}`}>SUPER</span>
+          <span className="font-bold">{x.label}</span>
+          <span className={`font-black ${up ? "text-emerald-300" : "text-red-300"}`}>{up ? "صاعد ↑" : "هابط ↓"}</span>
+          <span className="mr-auto font-mono text-[12px] text-white/70">{left > 0 ? `${Math.ceil(left / 1000)}ث` : ""}</span>
+        </div>
+        <div className="text-[12px] text-white/70">دخول {x.entry?.toFixed(x.decimals)} · فريم الدخول <b>{FRAME_LABEL[x.entryFrame] ?? x.entryFrame}</b> · {x.agree}/{x.total} فريمات · اندماج {x.strongest}/4</div>
+        <div className="flex flex-wrap gap-1">
+          {x.frames.map((f: any) => (
+            <span key={f.frame} className={`text-[10px] px-1.5 py-0.5 rounded ${f.score > 0 ? "bg-emerald-500/25 text-emerald-200" : f.score < 0 ? "bg-red-500/25 text-red-200" : "bg-white/5 text-white/35"}`}>
+              {FRAME_LABEL[f.frame] ?? f.frame} {f.score > 0 ? "+" : ""}{f.score}
+            </span>
+          ))}
+        </div>
+        {x.status !== "open" && (
+          <div className={`text-[12px] font-bold ${x.status === "win" ? "text-emerald-300" : x.status === "loss" ? "text-red-300" : "text-white/60"}`}>
+            {x.status === "win" ? "✓ ربح" : x.status === "loss" ? "✗ خسارة" : x.status === "tie" ? "تعادل" : "ملغاة"}{x.exitPrice != null ? ` — الإغلاق ${Number(x.exitPrice).toFixed(x.decimals)}` : ""}
+          </div>
+        )}
+        {left > 0 && <button onClick={() => onPick(x.pair, x.entryFrame)} className="w-full h-9 rounded-xl bg-white/10 text-[13px] font-bold">حلّل بالذكاء الاصطناعي</button>}
+      </div>
+    );
+  };
+  return (
+    <div className="space-y-3">
+      <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[12px] text-amber-100 leading-relaxed">
+        <b>SUPER SIGNALS</b> — تظهر تلقائياً حين يتفق <b>5 فريمات أو أكثر</b> (من 9) على الاتجاه <b>و</b>يكون على أحدها <b>3 من 4</b> محركات اندماج. الدخول فوراً، والمدة شمعة واحدة من أقصر فريم قوي. كل إشارة تُسجَّل وتُحسب نتيجتها بالسعر الحي.
+        <div className="text-amber-200/60 mt-1">يمسح {d?.state?.scannedPairs ?? "…"} زوجاً مفتوحاً كل 20 ثانية{d?.state?.lastRun ? ` · آخر مسح منذ ${Math.max(0, Math.round((now - d.state.lastRun) / 1000))} ث` : " · يبدأ الآن…"}</div>
+      </div>
+      {st && (
+        <div className="grid grid-cols-3 gap-2 text-center">
+          <div className="rounded-xl bg-white/[0.04] border border-white/10 p-2"><div className="text-[10px] text-white/50">فوز SUPER</div><div className={`font-black ${st.winRate == null ? "" : st.winRate >= be ? "text-emerald-300" : "text-red-300"}`}>{st.winRate == null ? "—" : `${(st.winRate * 100).toFixed(1)}%`}</div><div className="text-[10px] text-white/40">التعادل {(be * 100).toFixed(1)}%</div></div>
+          <div className="rounded-xl bg-white/[0.04] border border-white/10 p-2"><div className="text-[10px] text-white/50">صفقات</div><div className="font-black">{st.wins + st.losses}</div><div className="text-[10px] text-white/40">ر{st.wins} · خ{st.losses}</div></div>
+          <div className="rounded-xl bg-white/[0.04] border border-white/10 p-2"><div className="text-[10px] text-white/50">أطول خسائر</div><div className="font-black text-amber-200">{st.maxLossStreak}</div><div className="text-[10px] text-white/40">متتالية</div></div>
+        </div>
+      )}
+      {q.isLoading && <div className="flex justify-center py-8"><Loader2 className="w-6 h-6 animate-spin text-white/50" /></div>}
+      {live.length > 0 && <div className="text-[12px] font-bold text-amber-300">إشارات حيّة الآن</div>}
+      {live.map((x: any) => <Card key={x.tradeId} x={x} />)}
+      {d && live.length === 0 && <div className="rounded-2xl border border-white/5 bg-white/[0.02] p-4 text-center text-[13px] text-white/45">لا إشارة SUPER الآن — الشرط صارم، وتظهر هنا تلقائياً مع اهتزاز حين تتحقق.</div>}
+      {done.length > 0 && <div className="text-[12px] font-bold text-white/50 pt-1">آخر إشارات SUPER</div>}
+      {done.slice(0, 15).map((x: any) => <Card key={x.tradeId} x={x} />)}
+    </div>
+  );
+}
+
 function TodayTab() {
   const [scope, setScope] = useState<"today" | "all">("today");
   const q = trpc.tradingAnalysis.signalBotStats.useQuery({ scope }, { refetchInterval: 5000 });
@@ -519,9 +592,9 @@ function TodayTab() {
 }
 
 export default function SignalBot() {
-  const [tab, setTab] = useState<"signal" | "scan" | "today">("signal");
+  const [tab, setTab] = useState<"signal" | "super" | "scan" | "today">("signal");
   const [preset, setPreset] = useState<Preset>(null);
-  const title = useMemo(() => (tab === "signal" ? "الإشارة" : tab === "scan" ? "فرص الآن" : "سجل النتائج"), [tab]);
+  const title = useMemo(() => (tab === "signal" ? "الإشارة" : tab === "super" ? "SUPER SIGNALS" : tab === "scan" ? "فرص الآن" : "سجل النتائج"), [tab]);
   const pick = (pair: string, frame: string) => { setPreset(p => ({ pair, frame, n: (p?.n ?? 0) + 1 })); setTab("signal"); };
   // Browser auto-translate (Chrome/Google Translate) rewrites text nodes behind React's back;
   // the next live update (countdown, result, readings) then crashes with
@@ -557,11 +630,12 @@ export default function SignalBot() {
         {/* SignalTab stays mounted so a running countdown survives a tab switch */}
         <div className={tab === "signal" ? "" : "hidden"}><SignalTab preset={preset} /></div>
         {tab === "scan" && <ScanTab onPick={pick} />}
+        {tab === "super" && <SuperTab onPick={pick} />}
         {tab === "today" && <TodayTab />}
       </main>
       <nav className="fixed bottom-0 inset-x-0 bg-[#0b0b0d]/95 backdrop-blur border-t border-white/5" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
-        <div className="max-w-md mx-auto grid grid-cols-3 h-16">
-          {([["signal", "الإشارة", Zap], ["scan", "فرص الآن", Radio], ["today", "اليوم", CalendarDays]] as const).map(([k, label, Icon]) => (
+        <div className="max-w-md mx-auto grid grid-cols-4 h-16">
+          {([["signal", "الإشارة", Zap], ["super", "SUPER", Sparkles], ["scan", "فرص الآن", Radio], ["today", "اليوم", CalendarDays]] as const).map(([k, label, Icon]) => (
             <button key={k} onClick={() => setTab(k)} className={`flex flex-col items-center justify-center gap-1 text-[12px] ${tab === k ? "text-orange-400" : "text-white/50"}`}>
               <Icon className="w-5 h-5" />{label}
             </button>

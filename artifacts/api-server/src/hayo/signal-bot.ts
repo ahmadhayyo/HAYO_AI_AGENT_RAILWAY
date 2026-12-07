@@ -15,7 +15,7 @@ import { db } from "@workspace/db";
 import { sql } from "drizzle-orm";
 import { fetchOhlcFallback, dropFormingCandle, isFxMarketOpen, fetchRealtimePrice } from "./market-data";
 import { startLiveFeed, liveTick, recentTicks, tickAt } from "./live-feed";
-import { OTC_PAIRS, quotexCandles, startQuotexFeed, quotexStatus } from "./quotex-feed";
+import { OTC_PAIRS, quotexCandles, startQuotexFeed, quotexStatus, onOtcRegistered, otcAssetOpen } from "./quotex-feed";
 import { computeMarketReading, type MarketReading } from "./market-reading";
 import { callProvider, hasNativeKey, type AIProvider } from "./providers";
 
@@ -24,10 +24,11 @@ export const BOT_PAIRS: Record<string, string> = {
   AUDUSD: "AUD/USD", NZDUSD: "NZD/USD", USDCAD: "USD/CAD", EURGBP: "EUR/GBP", EURJPY: "EUR/JPY",
   EURCHF: "EUR/CHF", AUDCAD: "AUD/CAD", XAUUSD: "XAU/USD", XAGUSD: "XAG/USD",
   BTCUSD: "BTC/USD", ETHUSD: "ETH/USD",                       // crypto: trades 24/7 (Binance live)
-  // Quotex OTC (broker-generated prices, 24/7) — live only when QUOTEX_SSID is set and authorized
-  ...Object.fromEntries(Object.entries(OTC_PAIRS).map(([k, v]) => [k, v.symbol])),
 };
-export const BOT_FRAMES: Record<string, number> = { "5s": 5, "15s": 15, "30s": 30, "1m": 60, "2m": 120, "3m": 180, "5m": 300, "15m": 900 };
+// Quotex OTC (broker-generated prices) — mirrored from the OTC registry, which grows at runtime with
+// every *_otc instrument Quotex lists (exotics like USDCOP_otc have no live-market twin).
+onOtcRegistered((pair, symbol) => { BOT_PAIRS[pair] = symbol; });
+export const BOT_FRAMES: Record<string, number> = { "5s": 5, "10s": 10, "15s": 15, "30s": 30, "1m": 60, "2m": 120, "3m": 180, "5m": 300, "15m": 900 };
 export type BotFrame = keyof typeof BOT_FRAMES;
 
 const PAYOUT = Number(process.env.HAYO_BOT_PAYOUT ?? 0.85);
@@ -47,10 +48,18 @@ interface Bar { t: number; o: number; h: number; l: number; c: number }
 export const CRYPTO_PAIRS = new Set(["BTCUSD", "ETHUSD"]);
 export const isOtc = (pair: string) => pair.endsWith("_OTC");
 const otcLive = () => quotexStatus().status === "authorized";
-export const pairOpen = (pair: string) => (isOtc(pair) ? otcLive() : CRYPTO_PAIRS.has(pair) || isFxMarketOpen());
+// OTC: open only if Quotex does not flag the asset closed AND it ticks right now (per asset, not per feed)
+export const pairOpen = (pair: string) => (isOtc(pair) ? otcLive() && otcAssetOpen(pair) : CRYPTO_PAIRS.has(pair) || isFxMarketOpen());
 const basePair = (pair: string) => pair.replace(/_OTC$/, "");
 
+const STD_BASES = new Set(["EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "USDCHF", "AUDUSD", "NZDUSD", "USDCAD", "EURGBP", "EURJPY", "EURCHF", "AUDCAD", "XAUUSD", "XAGUSD", "BTCUSD", "ETHUSD"]);
+/** Exotic OTC (USDCOP ~4000, USDIDR ~16000, USDBRL ~5.5 ...): precision from the live price magnitude. */
+function dynDecimals(pair: string): number {
+  const px = liveTick(BOT_PAIRS[pair] ?? "", 600_000)?.price ?? 0;
+  return px >= 1000 ? 2 : px >= 100 ? 3 : px >= 10 ? 4 : 5;
+}
 function pipOf(pair: string): number {
+  if (isOtc(pair) && !STD_BASES.has(basePair(pair))) return 10 ** -(dynDecimals(pair) - 1);
   pair = basePair(pair);
   if (pair === "BTCUSD") return 1;
   if (pair === "ETHUSD") return 0.1;
@@ -59,6 +68,7 @@ function pipOf(pair: string): number {
   return pair.endsWith("JPY") ? 0.01 : 0.0001;
 }
 export function decimalsOf(pair: string): number {
+  if (isOtc(pair) && !STD_BASES.has(basePair(pair))) return dynDecimals(pair);
   pair = basePair(pair);
   return CRYPTO_PAIRS.has(pair) || pair === "XAUUSD" ? 2 : pair === "XAGUSD" ? 3 : pair.endsWith("JPY") ? 3 : 5;
 }
@@ -317,6 +327,7 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   if (!frameSec) throw new Error("فريم غير مدعوم");
   startQuotexFeed();
   if (isOtc(pair) && !otcLive()) throw new Error(quotexStatus().configured ? `أزواج OTC غير متصلة الآن (Quotex: ${quotexStatus().status}${quotexStatus().lastError ? " — " + quotexStatus().lastError : ""})` : "أزواج OTC غير مفعّلة — أضف QUOTEX_SSID (رمز جلسة حساب Quotex التجريبي) في Railway");
+  if (isOtc(pair) && !otcAssetOpen(pair)) throw new Error(`${symbol} مغلق في Quotex الآن (لا أسعار منه أو تعرضه Quotex كمغلق) — لا إشارة على زوج مغلق`);
   if (!pairOpen(pair)) throw new Error("سوق الفوركس مغلق الآن (عطلة نهاية الأسبوع) — يعمل من الأحد 21:00 إلى الجمعة 21:00 UTC. BTC/USD وETH/USD متاحان الآن 24/7");
   startLiveFeed();
   const nowSec = Math.floor(Date.now() / 1000);
@@ -332,7 +343,9 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
     closedBars(symbol, trendInterval, 120),
   ]);
   if (ctx.length < 60) throw new Error("بيانات الشموع غير كافية الآن — حاول بعد لحظات");
-  const bars = isSec ? tickBars(symbol, frameSec, 150) : frameSec === 60 || frameSec === 300 || frameSec === 900 ? ctx : aggregate(ctx, frameSec, nowSec);
+  // OTC seconds frames: Quotex's own 5s/10s/15s/30s candles (bridged history + live ticks) — no warm-up
+  const otcSec = isSec && isOtc(pair) ? await quotexCandles(pair, frameSec, 150) : [];
+  const bars = isSec ? (otcSec.length >= 20 ? otcSec : tickBars(symbol, frameSec, 150)) : frameSec === 60 || frameSec === 300 || frameSec === 900 ? ctx : aggregate(ctx, frameSec, nowSec);
   if (bars.length < 20) throw new Error(isSec ? "البث الحي بدأ للتو — انتظر دقيقة حتى تتكوّن شموع الثواني" : "بيانات غير كافية");
   const closes = bars.map(b => b.c), ctxCloses = ctx.map(b => b.c);
   const pip = pipOf(pair), dec = decimalsOf(pair);
@@ -554,7 +567,10 @@ const scanCache = new Map<string, ScanResult>();
 /** Closed bars of a frame for one pair (seconds frames from live ticks). */
 async function frameBars(pair: string, frame: BotFrame): Promise<Bar[]> {
   const symbol = BOT_PAIRS[pair]; const sec = BOT_FRAMES[frame];
-  if (sec < 60) return tickBars(symbol, sec, 150);
+  if (sec < 60) {
+    if (isOtc(pair)) { const q = await quotexCandles(pair, sec, 150); if (q.length >= 60) return q; }
+    return tickBars(symbol, sec, 150);
+  }
   const interval = sec <= 180 ? "1min" : sec === 300 ? "5min" : "15min";
   const base = await closedBars(symbol, interval, interval === "1min" ? 600 : 300);
   return sec === 60 || sec === 300 || sec === 900 ? base : aggregate(base, sec, Math.floor(Date.now() / 1000));
@@ -572,7 +588,7 @@ export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
   const hit = scanCache.get(frame);
   if (hit && Math.floor(hit.at / (sec * 1000)) === Math.floor(now / (sec * 1000)) && now - hit.at < Math.max(10_000, sec * 1000)) return hit;
   let errors = 0, warming = 0;
-  const rows = await Promise.all(Object.keys(BOT_PAIRS).filter(p => (isOtc(p) ? otcLive() : !fxClosed || CRYPTO_PAIRS.has(p))).map(async (pair): Promise<ScanRow | null> => {
+  const rows = await Promise.all(Object.keys(BOT_PAIRS).filter(p => (isOtc(p) ? otcLive() && otcAssetOpen(p) : !fxClosed || CRYPTO_PAIRS.has(p))).map(async (pair): Promise<ScanRow | null> => {
     try {
       const bars = await frameBars(pair, frame);
       if (bars.length < 60) { errors++; if (sec < 60 && bars.length > 0) warming++; return null; }
@@ -645,4 +661,99 @@ export async function signalStats(userId: number, scope: "today" | "all"): Promi
     }),
     recent: list.slice(-30).reverse(),
   };
+}
+
+// ── SUPER SIGNALS ─────────────────────────────────────────────────────────────
+// A pair qualifies when >= 5 of the 9 frames vote the same way (sign of the measured fusion score)
+// AND at least one of those agreeing frames has >= 3 of the 4 fusion engines agreeing (|score| >= 3).
+// Entry frame = the SHORTEST strong frame; expiry = 1 candle of it; entry = live tick at detection.
+// Every super signal is journaled under a system owner (userId 0) and settled on the real tick, so
+// the SUPER tab shows its true win rate — the rule is the owner's, not a measured edge.
+export const SUPER_MIN_FRAMES = 5, SUPER_MIN_FUSION = 3;
+const SUPER_OWNER = 0;
+export interface SuperSignal {
+  tradeId: number; pair: string; label: string; direction: "HIGHER" | "LOWER";
+  frames: { frame: string; score: number }[]; agree: number; total: number;
+  entryFrame: string; strongest: number; entry: number; at: number; expiryAt: number; decimals: number;
+}
+const superRecent: SuperSignal[] = [];
+const superCooldown = new Map<string, number>();
+const superState = { lastRun: 0, running: false, viewersAt: 0, scannedPairs: 0, lastError: "" };
+
+async function superScanPair(pair: string): Promise<SuperSignal | null> {
+  const votes: { frame: string; score: number; sec: number }[] = [];
+  for (const frame of Object.keys(BOT_FRAMES) as BotFrame[]) {
+    try {
+      const bars = await frameBars(pair, frame);
+      if (bars.length < 60) continue;
+      votes.push({ frame, score: fusionEngines(bars).score, sec: BOT_FRAMES[frame] });
+    } catch { /* frame unavailable now */ }
+  }
+  const up = votes.filter(v => v.score > 0), down = votes.filter(v => v.score < 0);
+  const side = up.length >= SUPER_MIN_FRAMES ? up : down.length >= SUPER_MIN_FRAMES ? down : null;
+  if (!side) return null;
+  const strong = side.filter(v => Math.abs(v.score) >= SUPER_MIN_FUSION).sort((a, b) => a.sec - b.sec);
+  if (!strong.length) return null;
+  const symbol = BOT_PAIRS[pair];
+  const tick = liveTick(symbol, 10_000);
+  if (!tick) return null;
+  const direction: "HIGHER" | "LOWER" = side === up ? "HIGHER" : "LOWER";
+  const ef = strong[0];
+  const entryAt = Date.now(), durationSec = ef.sec;
+  const strongest = Math.max(...side.map(v => Math.abs(v.score)));
+  const R: BotReading[] = [
+    { key: "s_frames", label: "توافق الفريمات", value: `${side.length}/${votes.length}: ${side.map(v => `${v.frame}(${v.score > 0 ? "+" : ""}${v.score})`).join(" ")}`, lean: direction === "HIGHER" ? 1 : -1 },
+    { key: "f_score", label: "قوة الاندماج", value: `${direction === "HIGHER" ? "+" : "-"}${Math.abs(ef.score)} من 4 — فريم الدخول ${ef.frame}`, lean: direction === "HIGHER" ? 1 : -1 },
+  ];
+  const base: Omit<BotTrade, "id"> = {
+    pair, frame: ef.frame, frameSec: ef.sec, durationSec, direction, confidence: Math.round(50 + side.length * 3 + strongest * 2),
+    entry: tick.price, entryAt, expiryAt: entryAt + durationSec * 1000, exitPrice: null, status: "open", approx: false,
+    source: tick.source, provider: "super", reason: `SUPER: ${side.length} من ${votes.length} فريمات ${direction === "HIGHER" ? "صاعدة" : "هابطة"} + ${Math.abs(ef.score)}/4 اندماج على ${ef.frame}`,
+    readings: R, durationBy: "frame",
+  };
+  const id = await insertTrade(SUPER_OWNER, base);
+  const trade: BotTrade = { ...base, id };
+  setTimeout(() => { void settle(trade).catch(() => {}); }, durationSec * 1000 + 800);
+  return {
+    tradeId: id, pair, label: symbol, direction, frames: votes.map(v => ({ frame: v.frame, score: v.score })),
+    agree: side.length, total: votes.length, entryFrame: ef.frame, strongest, entry: tick.price, at: entryAt,
+    expiryAt: trade.expiryAt, decimals: decimalsOf(pair),
+  };
+}
+
+async function superScanOnce(): Promise<void> {
+  if (superState.running) return;
+  superState.running = true;
+  try {
+    startLiveFeed(); startQuotexFeed();
+    const now = Date.now();
+    const pairs = Object.keys(BOT_PAIRS).filter(p => pairOpen(p) && (superCooldown.get(p) ?? 0) <= now);
+    superState.scannedPairs = pairs.length;
+    for (let i = 0; i < pairs.length; i += 6) {
+      const found = await Promise.all(pairs.slice(i, i + 6).map(p => superScanPair(p).catch(() => null)));
+      for (const s of found) {
+        if (!s) continue;
+        superRecent.unshift(s);
+        superCooldown.set(s.pair, s.expiryAt + 5_000);                // one live super trade per pair at a time
+      }
+    }
+    superRecent.splice(40);
+    superState.lastRun = Date.now(); superState.lastError = "";
+  } catch (e: any) { superState.lastError = String(e?.message ?? e).slice(0, 120); }
+  finally { superState.running = false; }
+}
+
+// Runs while someone has the SUPER tab open (or opened it in the last 10 minutes) — every 20 s.
+setInterval(() => { if (Date.now() - superState.viewersAt < 10 * 60_000) void superScanOnce(); }, 20_000).unref?.();
+
+/** SUPER tab payload: live/recent super signals (settled lazily) + their own journal stats. */
+export async function superSignals(): Promise<{ signals: (SuperSignal & { status: BotTrade["status"]; exitPrice: number | null })[]; stats: BotStats; state: typeof superState; rule: string }> {
+  const first = superState.viewersAt === 0 || Date.now() - superState.viewersAt > 10 * 60_000;
+  superState.viewersAt = Date.now();
+  if (first) void superScanOnce();
+  const signals = await Promise.all(superRecent.slice(0, 25).map(async s => {
+    const t = await getSignalTrade(SUPER_OWNER, s.tradeId).catch(() => null);
+    return { ...s, status: t?.status ?? "open", exitPrice: t?.exitPrice ?? null };
+  }));
+  return { signals, stats: await signalStats(SUPER_OWNER, "all"), state: { ...superState }, rule: `${SUPER_MIN_FRAMES}+ فريمات متفقة + ${SUPER_MIN_FUSION}/4 اندماج` };
 }

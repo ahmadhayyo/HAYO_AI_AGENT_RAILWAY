@@ -22,11 +22,44 @@ import WebSocket from "ws";
 import { ingestTick, recentTicks } from "./live-feed";
 import { createHmac, timingSafeEqual } from "crypto";
 
-export const OTC_PAIRS: Record<string, { symbol: string; asset: string; base: string }> = Object.fromEntries(
-  ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD", "AUDCAD", "EURCHF"]
-    .map(p => [`${p}_OTC`, { symbol: `${p.slice(0, 3)}/${p.slice(3)} OTC`, asset: `${p}_otc`, base: p }]),
-);
-const PAIR_OF_ASSET: Record<string, string> = Object.fromEntries(Object.entries(OTC_PAIRS).map(([k, v]) => [v.asset.toLowerCase(), k]));
+// OTC registry: defaults below + every "*_otc" instrument Quotex lists (registered at runtime from the
+// bridge's instruments list). Exotic OTC pairs (USDCOP, USDPKR, ...) have NO live-market twin, so the
+// bot can only ever price them from Quotex itself.
+const MAJOR_OTC = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD", "AUDCAD", "EURCHF"];
+const EXOTIC_OTC = ["USDCOP", "USDPKR", "USDARS", "USDINR", "USDBDT", "USDBRL", "USDEGP", "USDNGN", "USDMXN", "USDIDR", "USDPHP", "USDTRY", "USDDZD", "USDZAR"];
+export const OTC_PAIRS: Record<string, { symbol: string; asset: string; base: string; name?: string; exotic: boolean }> = {};
+const PAIR_OF_ASSET: Record<string, string> = {};
+const otcListeners: ((pair: string, symbol: string) => void)[] = [];
+/** Called by the bot to mirror new OTC instruments into its pair list. */
+export function onOtcRegistered(cb: (pair: string, symbol: string) => void): void { otcListeners.push(cb); for (const [k, v] of Object.entries(OTC_PAIRS)) cb(k, v.symbol); }
+export function registerOtcAsset(asset: string, name?: string): string | null {
+  const a = String(asset).trim();
+  if (!/^[A-Za-z0-9#.]{3,16}_otc$/i.test(a)) return null;
+  const pair = a.toUpperCase().replace(/[#.]/g, "");                 // "USDBDT_otc" -> "USDBDT_OTC"
+  if (OTC_PAIRS[pair]) { if (name) OTC_PAIRS[pair].name = name; return pair; }
+  const base = pair.replace(/_OTC$/, "");
+  const symbol = /^[A-Z]{6}$/.test(base) ? `${base.slice(0, 3)}/${base.slice(3)} OTC` : `${base} OTC`;
+  OTC_PAIRS[pair] = { symbol, asset: a, base, name, exotic: !MAJOR_OTC.includes(base) };
+  PAIR_OF_ASSET[a.toLowerCase()] = pair;
+  for (const cb of otcListeners) cb(pair, symbol);
+  return pair;
+}
+for (const p of [...MAJOR_OTC, ...EXOTIC_OTC]) registerOtcAsset(`${p}_otc`);
+
+// Per-asset state from Quotex: open flag (instruments list field 14) + last tick time.
+const otcOpenFlag = new Map<string, boolean>();          // asset(lower) -> open per Quotex
+const otcLastTick = new Map<string, number>();           // asset(lower) -> ms
+const OTC_TICK_FRESH_MS = 20_000;
+/** An OTC pair is tradable only if Quotex does not mark it closed AND it is ticking right now. */
+export function otcAssetOpen(pair: string): boolean {
+  const p = OTC_PAIRS[pair]; if (!p) return false;
+  const a = p.asset.toLowerCase();
+  if (otcOpenFlag.get(a) === false) return false;
+  return Date.now() - (otcLastTick.get(a) ?? 0) < OTC_TICK_FRESH_MS;
+}
+export function otcPairsState(): { id: string; label: string; open: boolean; exotic: boolean }[] {
+  return Object.entries(OTC_PAIRS).map(([id, v]) => ({ id, label: v.symbol, open: otcAssetOpen(id), exotic: v.exotic }));
+}
 
 export interface QBar { t: number; o: number; h: number; l: number; c: number }
 const state = {
@@ -76,17 +109,25 @@ export function verifyBridgeToken(token: string): number | null {
   return timingSafeEqual(Buffer.from(token), Buffer.from(want)) ? id : null;
 }
 
-/** Ingest a batch from the browser bridge: {ticks:[[asset, ts, price], ...], candles:{asset, period, data}} */
-export function bridgeIngest(body: any): { ticks: number; candles: number } {
-  let n = 0, c = 0;
+/** Ingest a batch from the browser bridge:
+ *  {ticks:[[asset, ts, price], ...], candles:{asset, period, data}, instruments:[[asset, open, name], ...]} */
+export function bridgeIngest(body: any): { ticks: number; candles: number; instruments: number } {
+  let n = 0, c = 0, ins = 0;
   const now = Date.now();
+  for (const row of Array.isArray(body?.instruments) ? body.instruments.slice(0, 600) : []) {
+    const asset = String(row?.[0] ?? "");
+    const pair = registerOtcAsset(asset, typeof row?.[2] === "string" ? row[2].slice(0, 40) : undefined);
+    if (pair) { otcOpenFlag.set(asset.toLowerCase(), !!row[1]); ins++; }
+  }
   for (const row of Array.isArray(body?.ticks) ? body.ticks.slice(0, 5000) : []) {
-    const pair = PAIR_OF_ASSET[String(row?.[0] ?? "").toLowerCase()];
+    const asset = String(row?.[0] ?? "");
+    const pair = PAIR_OF_ASSET[asset.toLowerCase()] ?? registerOtcAsset(asset);
     const ts = Number(row?.[1]), px = Number(row?.[2]);
     if (!pair || !(px > 0) || !isFinite(ts)) continue;
     const at = Math.min(ts > 1e12 ? ts : Math.round(ts * 1000), now);
     if (now - at > 120_000) continue;                                   // ignore stale replays
     ingestTick(OTC_PAIRS[pair].symbol, px, at, "quotex-bridge");
+    otcLastTick.set(OTC_PAIRS[pair].asset.toLowerCase(), now);
     n++;
   }
   const cd = body?.candles;
@@ -100,7 +141,7 @@ export function bridgeIngest(body: any): { ticks: number; candles: number } {
     if (!bridgeLive()) { bridge.since = now; console.log("[Quotex] browser bridge live — OTC ticks arriving"); }
     bridge.lastTick = now; bridge.ticks += n;
   }
-  return { ticks: n, candles: c };
+  return { ticks: n, candles: c, instruments: ins };
 }
 
 /** Bridge candles extended to "now" with bars built from the bridged live ticks. */
@@ -155,6 +196,7 @@ export function handleQuotexFrame(raw: any, isBinary = false): void {
       if (!pair || !(px > 0) || !isFinite(ts)) continue;
       const at = ts > 1e12 ? ts : Math.round(ts * 1000);
       ingestTick(OTC_PAIRS[pair].symbol, px, Math.min(at, Date.now()), "quotex-otc");
+      otcLastTick.set(OTC_PAIRS[pair].asset.toLowerCase(), Date.now());
       state.lastTick = Date.now(); state.ticks++;
     }
     return;
