@@ -100,7 +100,10 @@ function SignalTab({ preset }: { preset: Preset }) {
   const busy = analyze.isPending;
   const crypto: string[] = (meta.data as any)?.crypto ?? ["BTCUSD", "ETHUSD"];
   const fxClosed = !!meta.data && !meta.data.marketOpen;
-  const closed = fxClosed && !crypto.includes(pair);
+  const isOtcPair = pair.endsWith("_OTC");
+  const otc = (meta.data as any)?.otc as { configured: boolean; status: string; lastError: string } | undefined;
+  const otcLive = otc?.status === "authorized";
+  const closed = (fxClosed && !crypto.includes(pair) && !isOtcPair) || (isOtcPair && !otcLive);
   // weekend: start on a crypto pair so the bot can be used right away
   useEffect(() => { if (fxClosed && !crypto.includes(pair)) setPair("BTCUSD"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [fxClosed]);
   const up = trade?.direction === "HIGHER";
@@ -109,7 +112,14 @@ function SignalTab({ preset }: { preset: Preset }) {
 
   return (
     <div className="space-y-3">
-      {closed && (
+      {isOtcPair && !otcLive && (
+        <div className="rounded-2xl border border-fuchsia-400/30 bg-fuchsia-500/10 p-3 text-[12px] text-fuchsia-100 leading-relaxed">
+          {otc?.configured
+            ? <>أزواج OTC غير متصلة الآن (Quotex: {otc.status}){otc.lastError ? ` — ${otc.lastError}` : ""}. إن كان "rejected" فرمز الجلسة انتهى: حدّث QUOTEX_SSID.</>
+            : <>أزواج OTC غير مفعّلة. افتح Quotex على <b>الحساب التجريبي</b> ← F12 ← Console ← اكتب <code>window.settings.token</code> وانسخ الناتج ← ضعه في Railway باسم <code>QUOTEX_SSID</code>.</>}
+        </div>
+      )}
+      {closed && !isOtcPair && (
         <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[13px] text-amber-200">
           سوق الفوركس مغلق الآن — يعمل من الأحد 21:00 إلى الجمعة 21:00 بتوقيت UTC.
           <div className="mt-2 flex gap-2">
@@ -131,9 +141,16 @@ function SignalTab({ preset }: { preset: Preset }) {
           <Radio className="w-4 h-4 text-emerald-400" />
           <select value={pair} onChange={e => setPair(e.target.value)} disabled={busy}
             className="flex-1 bg-transparent text-lg font-bold outline-none [&>option]:bg-zinc-900">
-            {(meta.data?.pairs ?? [{ id: "EURUSD", label: "EUR/USD" }]).map((p: any) => <option key={p.id} value={p.id}>{p.label}</option>)}
+            <optgroup label="أسواق حية">
+              {(meta.data?.pairs ?? [{ id: "EURUSD", label: "EUR/USD" }]).filter((p: any) => !p.id.endsWith("_OTC")).map((p: any) => <option key={p.id} value={p.id}>{p.label}</option>)}
+            </optgroup>
+            <optgroup label={`OTC · Quotex${otcLive ? "" : " (غير متصل)"}`}>
+              {(meta.data?.pairs ?? []).filter((p: any) => p.id.endsWith("_OTC")).map((p: any) => <option key={p.id} value={p.id}>{p.label}</option>)}
+            </optgroup>
           </select>
-          <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">سوق حي</span>
+          {isOtcPair
+            ? <span className="text-[11px] px-2 py-0.5 rounded-full bg-fuchsia-500/15 text-fuchsia-300">OTC · Quotex</span>
+            : <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">سوق حي</span>}
         </div>
         <div className="flex flex-wrap gap-1.5">
           {(meta.data?.frames ?? Object.keys(FRAME_LABEL)).map((f: string) => (

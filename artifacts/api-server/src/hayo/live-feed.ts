@@ -103,6 +103,11 @@ function onTick(symbol: string, bid: number, ask: number, at: number, source: st
   }
 }
 
+/** Feed a tick from an external connector (e.g. the Quotex OTC feed) into the shared tick store. */
+export function ingestTick(symbol: string, price: number, at: number, source: string): void {
+  onTick(symbol, price, price, at, source);
+}
+
 /** Latest live tick (bid), or null when the stream has nothing fresh. */
 export function liveTick(symbol: string, maxAgeMs = FRESH_MS): LiveTick | null {
   const t = ticks.get(symbol);

@@ -15,6 +15,7 @@ import { db } from "@workspace/db";
 import { sql } from "drizzle-orm";
 import { fetchOhlcFallback, dropFormingCandle, isFxMarketOpen, fetchRealtimePrice } from "./market-data";
 import { startLiveFeed, liveTick, recentTicks, tickAt } from "./live-feed";
+import { OTC_PAIRS, quotexCandles, startQuotexFeed, quotexStatus } from "./quotex-feed";
 import { computeMarketReading, type MarketReading } from "./market-reading";
 import { callProvider, hasNativeKey, type AIProvider } from "./providers";
 
@@ -23,6 +24,8 @@ export const BOT_PAIRS: Record<string, string> = {
   AUDUSD: "AUD/USD", NZDUSD: "NZD/USD", USDCAD: "USD/CAD", EURGBP: "EUR/GBP", EURJPY: "EUR/JPY",
   EURCHF: "EUR/CHF", AUDCAD: "AUD/CAD", XAUUSD: "XAU/USD", XAGUSD: "XAG/USD",
   BTCUSD: "BTC/USD", ETHUSD: "ETH/USD",                       // crypto: trades 24/7 (Binance live)
+  // Quotex OTC (broker-generated prices, 24/7) — live only when QUOTEX_SSID is set and authorized
+  ...Object.fromEntries(Object.entries(OTC_PAIRS).map(([k, v]) => [k, v.symbol])),
 };
 export const BOT_FRAMES: Record<string, number> = { "5s": 5, "15s": 15, "30s": 30, "1m": 60, "2m": 120, "3m": 180, "5m": 300, "15m": 900 };
 export type BotFrame = keyof typeof BOT_FRAMES;
@@ -42,9 +45,13 @@ interface Bar { t: number; o: number; h: number; l: number; c: number }
 
 /** Crypto trades 24/7 — the bot and the scanner keep working on weekends with these. */
 export const CRYPTO_PAIRS = new Set(["BTCUSD", "ETHUSD"]);
-export const pairOpen = (pair: string) => CRYPTO_PAIRS.has(pair) || isFxMarketOpen();
+export const isOtc = (pair: string) => pair.endsWith("_OTC");
+const otcLive = () => quotexStatus().status === "authorized";
+export const pairOpen = (pair: string) => (isOtc(pair) ? otcLive() : CRYPTO_PAIRS.has(pair) || isFxMarketOpen());
+const basePair = (pair: string) => pair.replace(/_OTC$/, "");
 
 function pipOf(pair: string): number {
+  pair = basePair(pair);
   if (pair === "BTCUSD") return 1;
   if (pair === "ETHUSD") return 0.1;
   if (pair === "XAUUSD") return 0.1;
@@ -52,6 +59,7 @@ function pipOf(pair: string): number {
   return pair.endsWith("JPY") ? 0.01 : 0.0001;
 }
 export function decimalsOf(pair: string): number {
+  pair = basePair(pair);
   return CRYPTO_PAIRS.has(pair) || pair === "XAUUSD" ? 2 : pair === "XAGUSD" ? 3 : pair.endsWith("JPY") ? 3 : 5;
 }
 
@@ -62,6 +70,13 @@ async function closedBars(symbol: string, interval: string, n: number): Promise<
   const ttl = interval === "1min" ? 15_000 : 45_000;
   const hit = barCache.get(key);
   if (hit && Date.now() - hit.at < ttl) return hit.bars;
+  if (symbol.endsWith(" OTC")) {                         // Quotex OTC: candles come from the broker itself
+    const pair = Object.keys(OTC_PAIRS).find(k => OTC_PAIRS[k].symbol === symbol)!;
+    const sec: Record<string, number> = { "1min": 60, "5min": 300, "15min": 900, "1h": 3600, "4h": 14400 };
+    const q = await quotexCandles(pair, sec[interval] ?? 60, n);
+    if (q.length) barCache.set(key, { at: Date.now(), bars: q });
+    return q.length ? q : hit?.bars ?? [];
+  }
   const r = await fetchOhlcFallback(symbol, interval, n);
   if (!r || !Array.isArray(r.values) || !r.values.length) return hit?.bars ?? [];
   const vals = dropFormingCandle(r.values, interval);
@@ -300,6 +315,8 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   if (!symbol) throw new Error("زوج غير مدعوم");
   const frameSec = BOT_FRAMES[frame];
   if (!frameSec) throw new Error("فريم غير مدعوم");
+  startQuotexFeed();
+  if (isOtc(pair) && !otcLive()) throw new Error(quotexStatus().configured ? `أزواج OTC غير متصلة الآن (Quotex: ${quotexStatus().status}${quotexStatus().lastError ? " — " + quotexStatus().lastError : ""})` : "أزواج OTC غير مفعّلة — أضف QUOTEX_SSID (رمز جلسة حساب Quotex التجريبي) في Railway");
   if (!pairOpen(pair)) throw new Error("سوق الفوركس مغلق الآن (عطلة نهاية الأسبوع) — يعمل من الأحد 21:00 إلى الجمعة 21:00 UTC. BTC/USD وETH/USD متاحان الآن 24/7");
   startLiveFeed();
   const nowSec = Math.floor(Date.now() / 1000);
@@ -406,7 +423,7 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
 
   // Claude + Gemini decide in parallel (always a direction); the measured fusion breaks a disagreement
   {
-    const sys = `You are a binary-options analyst for LIVE forex pairs (not OTC). You receive 8 readings, recent closed candles of the trading frame, statistical support/resistance levels and the live price.
+    const sys = `${isOtc(pair) ? "NOTE: this is a QUOTEX OTC instrument — a broker-generated price, not the interbank market. The measured facts below were measured on REAL markets and may not hold here; weigh the candles and ticks themselves. " : ""}You are a binary-options analyst for ${isOtc(pair) ? "Quotex OTC" : "LIVE forex"} pairs. You receive 8 readings, recent closed candles of the trading frame, statistical support/resistance levels and the live price.
 Decide the direction of price at expiry: HIGHER or LOWER. You MUST choose one — "wait" is not allowed.
 ${durationBy === "ai" ? `Also choose the expiry in candles of the frame (integer 1-7): short when price sits at a level and is reacting, longer when the higher trend and momentum agree.` : `The expiry is fixed at 1 candle of the frame.`}
 MEASURED FACTS (real data, 23 pairs, out-of-sample) — weigh them above textbook rules:
@@ -550,12 +567,12 @@ async function frameBars(pair: string, frame: BotFrame): Promise<Bar[]> {
 export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
   if (!BOT_FRAMES[frame]) throw new Error("فريم غير مدعوم");
   const fxClosed = !isFxMarketOpen();                           // weekend: scan the crypto pairs only
-  startLiveFeed();
+  startLiveFeed(); startQuotexFeed();
   const sec = BOT_FRAMES[frame], now = Date.now();
   const hit = scanCache.get(frame);
   if (hit && Math.floor(hit.at / (sec * 1000)) === Math.floor(now / (sec * 1000)) && now - hit.at < Math.max(10_000, sec * 1000)) return hit;
   let errors = 0, warming = 0;
-  const rows = await Promise.all(Object.keys(BOT_PAIRS).filter(p => !fxClosed || CRYPTO_PAIRS.has(p)).map(async (pair): Promise<ScanRow | null> => {
+  const rows = await Promise.all(Object.keys(BOT_PAIRS).filter(p => (isOtc(p) ? otcLive() : !fxClosed || CRYPTO_PAIRS.has(p))).map(async (pair): Promise<ScanRow | null> => {
     try {
       const bars = await frameBars(pair, frame);
       if (bars.length < 60) { errors++; if (sec < 60 && bars.length > 0) warming++; return null; }

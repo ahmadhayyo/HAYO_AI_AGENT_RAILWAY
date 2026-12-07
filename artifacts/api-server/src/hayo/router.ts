@@ -16,6 +16,7 @@ import {
 import { technicalVerdict as unifiedVerdict, aiDecisionGates, type VerdictInput } from "./tech-verdict";
 import { aiConsensus, aiLevelsProblem, MIN_AI_ANSWERS, type AiConsensus } from "./ai-consensus";
 import { computeMarketReading, readingText, intervalSeconds, type MarketReading } from "./market-reading";
+import { OTC_PAIRS, startQuotexFeed, quotexStatus } from "./quotex-feed";
 import { analyzeSignal, getSignalTrade, signalStats, scanOpportunities, CRYPTO_PAIRS, BOT_PAIRS, BOT_FRAMES, BREAKEVEN_WR as BOT_BREAKEVEN_WR, type BotFrame } from "./signal-bot";
 import { decide, type TechDecision } from "./tech-decision";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "./pro-analysis";
@@ -3459,13 +3460,14 @@ const root = document.getElementById('root');`;
   // ==================== Trading Analysis ====================
   tradingAnalysis: router({
     // ── Signal Bot (mobile binary-options signals on LIVE pairs) ─────────
-    signalBotMeta: tradingProcedure.query(() => ({
+    signalBotMeta: tradingProcedure.query(() => { startQuotexFeed(); const q = quotexStatus(); return {
       pairs: Object.entries(BOT_PAIRS).map(([id, label]) => ({ id, label })),
+      otc: { configured: q.configured, status: q.status, lastError: q.lastError, host: q.host, pairs: Object.keys(OTC_PAIRS) },
       frames: Object.keys(BOT_FRAMES),
       marketOpen: isFxMarketOpen(),
       crypto: [...CRYPTO_PAIRS],
       breakevenWr: BOT_BREAKEVEN_WR,
-    })),
+    }; }),
     signalBotAnalyze: tradingProcedure
       .input(z.object({
         pair: z.enum(Object.keys(BOT_PAIRS) as [string, ...string[]]),
