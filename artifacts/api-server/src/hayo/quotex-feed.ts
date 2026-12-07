@@ -19,7 +19,8 @@
  * Unofficial and reverse-engineered: Quotex can change it or restrict the account. Read-only: no orders.
  */
 import WebSocket from "ws";
-import { ingestTick } from "./live-feed";
+import { ingestTick, recentTicks } from "./live-feed";
+import { createHmac, timingSafeEqual } from "crypto";
 
 export const OTC_PAIRS: Record<string, { symbol: string; asset: string; base: string }> = Object.fromEntries(
   ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD", "AUDCAD", "EURCHF"]
@@ -39,7 +40,85 @@ const waiters = new Map<string, (rows: QBar[]) => void>();
 let reqIndex = Math.floor(Date.now() / 1000);
 
 export function quotexConfigured(): boolean { return !!(process.env.QUOTEX_SSID || "").trim(); }
-export function quotexStatus() { return { ...state, configured: quotexConfigured(), host: host() }; }
+
+// ── Browser bridge ────────────────────────────────────────────────────────
+// Quotex sits behind Cloudflare: any non-browser websocket (Railway AND the owner's own PC with
+// Node) gets HTTP 403 "cf-mitigated: challenge". Only a real, logged-in browser passes. So the
+// owner's Quotex tab runs a small script (built in the bot page) that opens the SAME socket from
+// inside the page and forwards OTC ticks + candles here (POST /api/otc/ingest/<token>).
+const bridge = { lastTick: 0, ticks: 0, since: 0, candles: 0 };
+const BRIDGE_FRESH_MS = 30_000;
+const candleStore = new Map<string, QBar[]>();      // `${asset}|${period}` -> closed candles (oldest-first)
+const bridgeLive = () => Date.now() - bridge.lastTick < BRIDGE_FRESH_MS;
+
+export function quotexStatus() {
+  const live = bridgeLive();
+  return {
+    ...state,
+    status: live ? ("authorized" as const) : state.status,
+    mode: live ? "bridge" : state.status === "authorized" ? "server" : "none",
+    configured: quotexConfigured() || bridge.ticks > 0,
+    host: host(),
+    bridge: { ...bridge, live },
+  };
+}
+
+/** Per-user bridge token: `${userId}.${hmac}` — stable, unguessable, no storage needed. */
+export function bridgeTokenFor(userId: number): string {
+  const secret = process.env.QUOTEX_BRIDGE_SECRET || process.env.DATABASE_URL || "hayo-bridge";
+  return `${userId}.${createHmac("sha256", secret).update(`otc-bridge:${userId}`).digest("hex").slice(0, 32)}`;
+}
+export function verifyBridgeToken(token: string): number | null {
+  const id = Number(String(token).split(".")[0]);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const want = bridgeTokenFor(id);
+  if (token.length !== want.length) return null;
+  return timingSafeEqual(Buffer.from(token), Buffer.from(want)) ? id : null;
+}
+
+/** Ingest a batch from the browser bridge: {ticks:[[asset, ts, price], ...], candles:{asset, period, data}} */
+export function bridgeIngest(body: any): { ticks: number; candles: number } {
+  let n = 0, c = 0;
+  const now = Date.now();
+  for (const row of Array.isArray(body?.ticks) ? body.ticks.slice(0, 5000) : []) {
+    const pair = PAIR_OF_ASSET[String(row?.[0] ?? "").toLowerCase()];
+    const ts = Number(row?.[1]), px = Number(row?.[2]);
+    if (!pair || !(px > 0) || !isFinite(ts)) continue;
+    const at = Math.min(ts > 1e12 ? ts : Math.round(ts * 1000), now);
+    if (now - at > 120_000) continue;                                   // ignore stale replays
+    ingestTick(OTC_PAIRS[pair].symbol, px, at, "quotex-bridge");
+    n++;
+  }
+  const cd = body?.candles;
+  if (cd && cd.asset && Array.isArray(cd.data) && Number(cd.period) > 0) {
+    const rows: QBar[] = [];
+    for (const x of cd.data.slice(-2000)) if (Array.isArray(x) && x.length >= 5) rows.push({ t: Number(x[0]), o: +x[1], c: +x[2], h: +x[3], l: +x[4] });
+    rows.sort((a, b) => a.t - b.t);
+    if (rows.length) { candleStore.set(`${String(cd.asset).toLowerCase()}|${Number(cd.period)}`, rows); c = rows.length; bridge.candles++; }
+  }
+  if (n) {
+    if (!bridgeLive()) { bridge.since = now; console.log("[Quotex] browser bridge live — OTC ticks arriving"); }
+    bridge.lastTick = now; bridge.ticks += n;
+  }
+  return { ticks: n, candles: c };
+}
+
+/** Bridge candles extended to "now" with bars built from the bridged live ticks. */
+function bridgeCandles(pair: string, periodSec: number, count: number): QBar[] {
+  const p = OTC_PAIRS[pair];
+  const stored = candleStore.get(`${p.asset.toLowerCase()}|${periodSec}`) ?? [];
+  const cur = Math.floor(Date.now() / 1000 / periodSec) * periodSec;
+  const lastT = stored.length ? stored[stored.length - 1].t : 0;
+  const ext: QBar[] = [];
+  for (const tk of recentTicks(p.symbol, (lastT + periodSec) * 1000)) {
+    const k = Math.floor(tk.at / 1000 / periodSec) * periodSec;
+    if (k <= lastT || k >= cur) continue;
+    const b = ext[ext.length - 1];
+    if (b && b.t === k) { b.h = Math.max(b.h, tk.bid); b.l = Math.min(b.l, tk.bid); b.c = tk.bid; }
+    else ext.push({ t: k, o: tk.bid, h: tk.bid, l: tk.bid, c: tk.bid });
+  }
+  return [...stored.filter(b => b.t < cur), ...ext].slice(-count);
+}
 const host = () => (process.env.QUOTEX_HOST || "quotex.com").trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
 
 function send(msg: string): void { if (ws && ws.readyState === WebSocket.OPEN) ws.send(msg); }
@@ -120,7 +199,8 @@ function subscribeAll(): void {
 /** Closed OTC candles (oldest-first) from history/load; [] on timeout. */
 export async function quotexCandles(pair: string, periodSec: number, count: number, timeoutMs = 8_000): Promise<QBar[]> {
   const p = OTC_PAIRS[pair];
-  if (!p || state.status !== "authorized") return [];
+  if (!p) return [];
+  if (state.status !== "authorized") return bridgeLive() ? bridgeCandles(pair, periodSec, count) : [];
   const index = ++reqIndex;
   const now = Math.floor(Date.now() / 1000);
   const wkey = `${p.asset.toLowerCase()}|${index}`;           // replies are matched lower-cased

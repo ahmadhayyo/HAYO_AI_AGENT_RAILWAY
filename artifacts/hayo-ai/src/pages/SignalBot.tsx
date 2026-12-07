@@ -64,8 +64,38 @@ function ReadingTile({ r, label, k, shown }: { r?: Reading; label: string; k: st
 
 type Preset = { pair: string; frame: string; n: number } | null;
 
+/**
+ * The OTC browser bridge: pasted into the owner's Quotex tab (DevTools console). Quotex is behind
+ * Cloudflare, which blocks every non-browser client, so the logged-in page itself opens the
+ * Quotex socket and forwards OTC ticks + candles to this platform. Read-only: never trades.
+ */
+function buildBridgeScript(origin: string, token: string, assets: string[]): string {
+  return `(()=>{const O=${JSON.stringify(origin)},T=${JSON.stringify(token)},A=${JSON.stringify(assets)},U=O+"/api/otc/ingest/"+T,R=O+"/api/otc/relay/"+T;
+if(window.__hayoOtc){console.log("HAYO OTC bridge already running");return}window.__hayoOtc=1;
+let ws,q=[],last=0,pop=null,popAt=0,direct=true,hp={},pingMs=24e3;
+const post=b=>{const s=JSON.stringify(b);if(direct){fetch(U,{method:"POST",mode:"no-cors",headers:{"Content-Type":"text/plain"},body:s}).catch(()=>{direct=false;console.log("HAYO: direct send blocked by the page, using the relay window");post(b)});return}
+if(!pop||pop.closed){pop=window.open(R,"hayo_otc_relay","width=360,height=200");popAt=Date.now();if(!pop){console.warn("HAYO: allow pop-ups for this site, then run the script again");return}}
+const send=()=>{try{pop.postMessage(b,O)}catch(_){}};Date.now()-popAt<2500?setTimeout(send,2500):send()};
+const flush=()=>{if(q.length){post({ticks:q});q=[]}last=Date.now()};
+const hist=()=>A.forEach((a,k)=>[60,300,900,3600].forEach((p,j)=>{const i=Date.now()*10+k*4+j;hp[i]=p;setTimeout(()=>ws&&ws.readyState===1&&ws.send('42["history/load",'+JSON.stringify({asset:a,index:i,time:Math.floor(Date.now()/1e3),offset:p*300,period:p})+"]"),(k*4+j)*250)}));
+function go(){ws=new WebSocket("wss://ws2."+location.hostname.replace(/^www\\./,"")+"/socket.io/?EIO=3&transport=websocket");ws.binaryType="arraybuffer";
+ws.onopen=()=>ws.send('42["authorization",'+JSON.stringify({session:window.settings.token,isDemo:1,tournamentId:0})+"]");
+ws.onmessage=e=>{let s=typeof e.data=="string"?e.data:new TextDecoder().decode(e.data);if(s.charCodeAt(0)===4)s=s.slice(1);
+if(s[0]==="0"){try{pingMs=(JSON.parse(s.slice(1)).pingInterval||25e3)-1e3}catch(_){}return}
+if(s.includes("s_authorization")){A.forEach(a=>ws.send('42["instruments/update",'+JSON.stringify({asset:a,period:60})+"]"));hist();console.log("%\\cHAYO OTC bridge: connected — keep this tab open","color:#0c0;font-weight:bold");return}
+if(s.includes("authorization/reject")){console.warn("HAYO: Quotex rejected the session — reload the Quotex page and paste the script again");return}
+const i=s.search(/[\\[{]/);if(i<0)return;let d;try{d=JSON.parse(s.slice(i))}catch(_){return}
+if(Array.isArray(d)&&typeof d[0]=="string"&&Array.isArray(d[1])&&Array.isArray(d[1][0]))d=d[1];
+if(Array.isArray(d)&&Array.isArray(d[0])&&typeof d[0][0]=="string"){for(const r of d)q.push([r[0],r[1],r[2]]);if(Date.now()-last>800)flush();return}
+const o=Array.isArray(d)&&typeof d[0]=="string"?d[1]:Array.isArray(d)&&d.length===1?d[0]:d;
+if(o&&o.asset&&(o.data||o.candles))post({candles:{asset:o.asset,period:o.period||hp[o.index]||60,data:o.data||o.candles}})};
+ws.onclose=()=>setTimeout(go,3e3)}
+go();setInterval(flush,1e3);setInterval(()=>ws&&ws.readyState===1&&ws.send("2"),pingMs);setInterval(()=>ws&&ws.readyState===1&&ws.send('42["tick"]'),5e3);setInterval(hist,6e5)})();`;
+}
+
 function SignalTab({ preset }: { preset: Preset }) {
-  const meta = trpc.tradingAnalysis.signalBotMeta.useQuery(undefined, { refetchInterval: 60_000 });
+  const meta = trpc.tradingAnalysis.signalBotMeta.useQuery(undefined, { refetchInterval: 15_000 });
+  const [copied, setCopied] = useState(false);
   const [pair, setPair] = useState("EURUSD");
   const [frame, setFrame] = useState("1m");
   const [durationBy, setDurationBy] = useState<"frame" | "ai">("frame");
@@ -113,10 +143,26 @@ function SignalTab({ preset }: { preset: Preset }) {
   return (
     <div className="space-y-3">
       {isOtcPair && !otcLive && (
-        <div className="rounded-2xl border border-fuchsia-400/30 bg-fuchsia-500/10 p-3 text-[12px] text-fuchsia-100 leading-relaxed">
-          {otc?.configured
-            ? <>أزواج OTC غير متصلة الآن (Quotex: {otc.status}){otc.lastError ? ` — ${otc.lastError}` : ""}. إن كان "rejected" فرمز الجلسة انتهى: حدّث QUOTEX_SSID.</>
-            : <>أزواج OTC غير مفعّلة. افتح Quotex على <b>الحساب التجريبي</b> ← F12 ← Console ← اكتب <code>window.settings.token</code> وانسخ الناتج ← ضعه في Railway باسم <code>QUOTEX_SSID</code>.</>}
+        <div className="rounded-2xl border border-fuchsia-400/30 bg-fuchsia-500/10 p-3 text-[12px] text-fuchsia-100 leading-relaxed space-y-2">
+          <div className="font-bold text-[13px]">ربط أزواج OTC (Quotex) — من كمبيوترك مرة واحدة</div>
+          <div>Quotex تحجب الخوادم وتقبل المتصفح فقط، لذلك يرسل متصفحك أسعار OTC إلى البوت:</div>
+          <ol className="list-decimal pr-4 space-y-1">
+            <li>على <b>الكمبيوتر</b>: افتح Quotex في Chrome على <b>الحساب التجريبي</b>.</li>
+            <li>اضغط الزر هنا لنسخ سكربت الربط (خاص بحسابك).</li>
+            <li>في تبويب Quotex: <b>Ctrl+Shift+J</b> ← <b>Ctrl+V</b> ← <b>Enter</b>. إن طُلب منك اكتب <code>allow pasting</code> ثم Enter ثم الصق مرة أخرى.</li>
+            <li>يظهر بالأخضر «HAYO OTC bridge: connected». <b>اترك تبويب Quotex مفتوحاً</b> — وبعدها تستعمل البوت من الموبايل عادي.</li>
+          </ol>
+          {(otc as any)?.bridgeToken && (
+            <button
+              onClick={() => {
+                const s = buildBridgeScript(window.location.origin, (otc as any).bridgeToken, (otc as any).assets ?? []);
+                navigator.clipboard.writeText(s).then(() => { setCopied(true); setTimeout(() => setCopied(false), 4000); }).catch(() => window.prompt("انسخ السكربت:", s));
+              }}
+              className="w-full h-10 rounded-xl bg-fuchsia-500 text-black font-bold">
+              {copied ? "✓ تم النسخ — الصقه في تبويب Quotex" : "انسخ سكربت الربط"}
+            </button>
+          )}
+          <div className="text-fuchsia-200/60 text-[11px]">الحالة: {otc?.status === "authorized" ? "متصل" : "غير متصل"} · يتحدّث كل 15 ثانية. السكربت يقرأ الأسعار فقط ولا يفتح صفقات.</div>
         </div>
       )}
       {closed && !isOtcPair && (

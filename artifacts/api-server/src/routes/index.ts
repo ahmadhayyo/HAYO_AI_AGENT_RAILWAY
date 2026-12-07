@@ -9,6 +9,7 @@ import telegramRouter from "./telegram";
 import extractArchiveRouter from "./extract-archive";
 import agentRouter from "./agent";
 import pentestRouter from "./pentest";
+import otcBridgeRouter from "./otc-bridge";
 import { strixPublicRouter, strixUserRouter } from "../hayo/strix-proxy";
 import { requireAuth, requireFeature, requireAdmin } from "../middlewares/requireAuth";
 
@@ -25,6 +26,8 @@ router.use(pentestRouter);
 // Strix engine self-registration (/api/strix/register): the owner's local engine
 // posts its current Cloudflare-tunnel URL here, authed by the shared engine token.
 router.use(strixPublicRouter);
+// OTC browser bridge (/api/otc/*): the owner's Quotex tab posts OTC ticks, authed by a per-user token.
+router.use(otcBridgeRouter);
 
 // ── Authenticated feature routes ─────────────────────────────────
 // These power expensive tools (LLM calls, decompilation, builds) and must not
