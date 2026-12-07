@@ -11,7 +11,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { trpc } from "@/lib/trpc";
 import {
   ArrowRight, TrendingUp, TrendingDown, Loader2, Activity, Layers, MoveVertical, Zap, Globe2,
-  LineChart, Crosshair, Gauge, RefreshCw, Sparkles, CalendarDays, Radio, CheckCircle2, XCircle, MinusCircle,
+  LineChart, Crosshair, Gauge, RefreshCw, Sparkles, CalendarDays, Radio,
 } from "lucide-react";
 
 type Reading = { key: string; label: string; value: string; lean: -1 | 0 | 1 };
@@ -82,11 +82,6 @@ function SignalTab({ preset }: { preset: Preset }) {
   const res = analyze.data as any;
   const trade: Trade | undefined = res?.trade;
   const expired = !!trade && now >= trade.expiryAt;
-  const tradeQ = trpc.tradingAnalysis.signalBotTrade.useQuery(
-    { id: trade?.id ?? 1 },
-    { enabled: !!trade && expired, refetchInterval: (q: any) => ((q.state.data as any)?.status && (q.state.data as any).status !== "open" ? false : 1500) },
-  );
-  const settled: Trade | undefined = tradeQ.data && (tradeQ.data as any).status !== "open" ? (tradeQ.data as any) : undefined;
 
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 250); return () => clearInterval(t); }, []);
   useEffect(() => {
@@ -274,13 +269,8 @@ function SignalTab({ preset }: { preset: Preset }) {
               </div>
             )}
             {expired && (
-              <div className="relative mt-3 rounded-xl bg-black/30 p-2.5 text-center text-[14px] font-bold">
-                {!settled ? <span className="inline-flex items-center gap-2 text-white/70"><Loader2 className="w-4 h-4 animate-spin" />حساب النتيجة بالسعر الحي…</span>
-                  : settled.status === "win" ? <span className="text-emerald-300 inline-flex items-center gap-1.5"><CheckCircle2 className="w-5 h-5" />ربح — الإغلاق {settled.exitPrice?.toFixed(dec)}</span>
-                  : settled.status === "loss" ? <span className="text-red-300 inline-flex items-center gap-1.5"><XCircle className="w-5 h-5" />خسارة — الإغلاق {settled.exitPrice?.toFixed(dec)}</span>
-                  : settled.status === "tie" ? <span className="text-white/80 inline-flex items-center gap-1.5"><MinusCircle className="w-5 h-5" />تعادل — الإغلاق {settled.exitPrice?.toFixed(dec)}</span>
-                  : <span className="text-amber-200">تعذّر حساب النتيجة (انقطاع البث)</span>}
-                {settled?.approx && <div className="text-[10px] font-normal text-white/50">سعر تقريبي — فات الخادمَ لحظةُ الانتهاء الدقيقة</div>}
+              <div className="relative mt-3 rounded-xl bg-black/30 p-2.5 text-center text-[13px] text-white/70">
+                انتهى الوقت المقترح — ادخل بحسب توقيتك (البوت لا يحسب ربح/خسارة لأنك تدخل بوقت مختلف).
               </div>
             )}
             <p className="relative mt-3 text-[12px] leading-relaxed text-white/75">🤖 {trade.reason}</p>
@@ -332,19 +322,49 @@ function SignalTab({ preset }: { preset: Preset }) {
         );
       })()}
 
+      {/* confluence strategies (NEW) — independent confirmation */}
+      {trade && showResult && trade.readings.some(x => x.key.startsWith("c_") && x.key !== "c_score") && (() => {
+        const cs = trade.readings.find(x => x.key === "c_score");
+        const sc = cs ? parseInt(cs.value, 10) || 0 : 0;
+        return (
+          <div className="rounded-2xl border border-sky-400/30 bg-sky-500/[0.06] p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[13px] font-bold">استراتيجيات التأكيد</span>
+              <span className={`text-[12px] font-black px-2 py-0.5 rounded-lg ${Math.abs(sc) >= 2 ? "bg-sky-500 text-black" : "bg-white/10 text-white/70"}`}>
+                {sc > 0 ? "+" : ""}{sc} / 4 {sc > 0 ? "↑" : sc < 0 ? "↓" : ""}
+              </span>
+            </div>
+            {trade.readings.filter(x => ["c_bb", "c_div", "c_rej", "c_run"].includes(x.key)).map(x => (
+              <div key={x.key} className="flex items-start gap-2 text-[12px]">
+                <span className={`mt-0.5 w-5 text-center font-black ${x.lean > 0 ? "text-emerald-300" : x.lean < 0 ? "text-red-300" : "text-white/30"}`}>{x.lean > 0 ? "↑" : x.lean < 0 ? "↓" : "·"}</span>
+                <div className="flex-1"><div className="text-white/85">{x.label}</div><div className="text-white/50">{x.value}</div></div>
+              </div>
+            ))}
+            {cs && <div className="text-[11px] text-sky-200/80 border-t border-white/5 pt-2">{cs.value}</div>}
+            {(() => { const tr = trade.readings.find(x => x.key === "tier"), rg = trade.readings.find(x => x.key === "regime"); return (tr || rg) ? (
+              <div className="flex flex-wrap gap-2 text-[11px] pt-1">
+                {tr && <span className="px-2 py-0.5 rounded-lg bg-black/30 text-sky-200/80">⚡ {tr.value}</span>}
+                {rg && <span className="px-2 py-0.5 rounded-lg bg-black/30 text-white/60">📊 {rg.value}</span>}
+              </div>
+            ) : null; })()}
+          </div>
+        );
+      })()}
+
       <button onClick={run} disabled={busy || !!closed}
         className="w-full h-14 rounded-2xl bg-orange-500 text-black text-lg font-black disabled:opacity-50 flex items-center justify-center gap-2 active:scale-[0.99]">
         {busy ? <><Loader2 className="w-5 h-5 animate-spin" />Claude يحلل…</> : trade ? <><RefreshCw className="w-5 h-5" />إشارة جديدة</> : <><Sparkles className="w-5 h-5" />حلّل الآن</>}
       </button>
       <p className="text-[11px] text-white/40 text-center leading-relaxed">
-        نقطة التعادل عند عائد {Math.round((1 / (meta.data?.breakevenWr ?? 0.5405) - 1) * 100)}٪ هي {((meta.data?.breakevenWr ?? 0.5405) * 100).toFixed(2)}٪ فوز.
-        كل إشارة تُسجَّل وتُحسب نتيجتها بالسعر الحي — راجع تبويب "اليوم" قبل المخاطرة. لا تضاعف قبل أن يُثبت السجل شيئاً.
+        القرار = الاندماج الأساسي المقاس (4 محركات) + تأكيد 4 استراتيجيات + حساسية مخصّصة لفريمك.
+        الفريمات الصغيرة (ثوانٍ و1–2د) تُعامَل بقيم أقصر وحساسية أعلى. لا توجد نسب ربح/خسارة — الإشارة دليل، لا ضمان. لا تضاعف.
       </p>
     </div>
   );
 }
 
 const VOTE_SHORT: Record<string, string> = { f_ribbon: "متوسطات", f_cross: "تقاطعات", f_rsi: "RSI×4", f_power: "قوة الدفع" };
+const CONF_SHORT: Record<string, string> = { c_bb: "بولينجر", c_div: "دايفرجنس", c_rej: "ذيل رفض", c_run: "إرهاق" };
 
 /** Opportunities now: the fusion engines over every live pair; tap one to analyse it. */
 function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) {
@@ -386,9 +406,18 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
                 {VOTE_SHORT[v.key] ?? v.key} {v.vote > 0 ? "↑" : v.vote < 0 ? "↓" : "·"}
               </span>
             ))}
+            {(r.confVotes ?? []).filter((v: any) => v.vote !== 0).map((v: any) => (
+              <span key={v.key} className={`text-[10px] px-1.5 py-0.5 rounded border ${v.vote > 0 ? "border-emerald-400/40 text-emerald-200/90" : "border-red-400/40 text-red-200/90"}`}>
+                {CONF_SHORT[v.key] ?? v.key} {v.vote > 0 ? "↑" : "↓"}
+              </span>
+            ))}
+            {r.flat && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200">هادئ</span>}
           </div>
         </div>
-        <span className={`text-[13px] font-black px-2 py-1 rounded-lg ${Math.abs(r.score) >= 2 ? "bg-violet-500 text-black" : "bg-white/10 text-white/60"}`}>{r.score > 0 ? "+" : ""}{r.score}</span>
+        <div className="flex flex-col items-center gap-0.5">
+          <span className={`text-[13px] font-black px-2 py-1 rounded-lg ${Math.abs(r.score) >= 2 ? "bg-violet-500 text-black" : "bg-white/10 text-white/60"}`}>{r.score > 0 ? "+" : ""}{r.score}</span>
+          {typeof r.conf === "number" && r.conf !== 0 && <span className={`text-[10px] ${Math.sign(r.conf) === Math.sign(r.score) ? "text-sky-300" : "text-amber-300"}`}>تأكيد {r.conf > 0 ? "+" : ""}{r.conf}</span>}
+        </div>
       </button>
     );
   };
@@ -424,7 +453,7 @@ function ScanTab({ onPick }: { onPick: (pair: string, frame: string) => void }) 
             </details>
           )}
           <p className="text-[11px] text-white/40 leading-relaxed">
-            الإشارة على الشمعة المغلقة الأخيرة. اضغط على زوج لتحليله فوراً وتسجيل الصفقة. مقاس: الاندماج القوي ≈51–53% فوز، والتعادل 54.05% عند عائد 85% — راقب تبويب "اليوم".
+            الترتيب حسب القناعة: الاندماج الأساسي القوي + تأكيد الاستراتيجيات. الفريمات الصغيرة بحساسية أعلى. اضغط زوجاً لتحليله بالذكاء الاصطناعي. «هادئ» = تقلّب منخفض، جودة أقل.
           </p>
         </>
       )}
@@ -446,9 +475,8 @@ function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void })
     if (fresh.length) setSeen(new Set([...seen, ...ids]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [d?.signals?.length, d?.signals?.[0]?.tradeId]);
-  const st = d?.stats; const be = st?.breakevenWr ?? 0.5405;
-  const live = (d?.signals ?? []).filter((x: any) => x.status === "open" && x.expiryAt > now);
-  const done = (d?.signals ?? []).filter((x: any) => !(x.status === "open" && x.expiryAt > now));
+  const live = (d?.signals ?? []).filter((x: any) => !x.expired && x.expiryAt > now);
+  const done = (d?.signals ?? []).filter((x: any) => x.expired || x.expiryAt <= now);
   const Card = ({ x }: { x: any }) => {
     const up = x.direction === "HIGHER"; const left = x.expiryAt - now;
     return (
@@ -459,7 +487,7 @@ function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void })
           <span className={`font-black ${up ? "text-emerald-300" : "text-red-300"}`}>{up ? "صاعد ↑" : "هابط ↓"}</span>
           <span className="mr-auto font-mono text-[12px] text-white/70">{left > 0 ? `${Math.ceil(left / 1000)}ث` : ""}</span>
         </div>
-        <div className="text-[12px] text-white/70">دخول {x.entry?.toFixed(x.decimals)} · فريم الدخول <b>{FRAME_LABEL[x.entryFrame] ?? x.entryFrame}</b> · {x.agree}/{x.total} فريمات · اندماج {x.strongest}/4</div>
+        <div className="text-[12px] text-white/70">دخول {x.entry?.toFixed(x.decimals)} · فريم الدخول <b>{FRAME_LABEL[x.entryFrame] ?? x.entryFrame}</b> · {x.agree}/{x.total} فريمات · اندماج أساسي {x.strongest}/4</div>
         <div className="flex flex-wrap gap-1">
           {x.frames.map((f: any) => (
             <span key={f.frame} className={`text-[10px] px-1.5 py-0.5 rounded ${f.score > 0 ? "bg-emerald-500/25 text-emerald-200" : f.score < 0 ? "bg-red-500/25 text-red-200" : "bg-white/5 text-white/35"}`}>
@@ -467,11 +495,9 @@ function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void })
             </span>
           ))}
         </div>
-        {x.status !== "open" && (
-          <div className={`text-[12px] font-bold ${x.status === "win" ? "text-emerald-300" : x.status === "loss" ? "text-red-300" : "text-white/60"}`}>
-            {x.status === "win" ? "✓ ربح" : x.status === "loss" ? "✗ خسارة" : x.status === "tie" ? "تعادل" : "ملغاة"}{x.exitPrice != null ? ` — الإغلاق ${Number(x.exitPrice).toFixed(x.decimals)}` : ""}
-          </div>
-        )}
+        {x.confluence ? <div className="text-[11px] text-sky-200/85">تأكيد الاستراتيجيات: {x.confluence} ({x.confNet > 0 ? "+" : ""}{x.confNet}/4)</div>
+          : <div className="text-[11px] text-white/40">بلا تأكيد إضافي ({x.confNet > 0 ? "+" : ""}{x.confNet}/4)</div>}
+        {left <= 0 && <div className="text-[12px] text-white/50">انتهى الوقت المقترح — ادخل بتوقيتك</div>}
         {left > 0 && <button onClick={() => onPick(x.pair, x.entryFrame)} className="w-full h-9 rounded-xl bg-white/10 text-[13px] font-bold">حلّل بالذكاء الاصطناعي</button>}
       </div>
     );
@@ -479,16 +505,10 @@ function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void })
   return (
     <div className="space-y-3">
       <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[12px] text-amber-100 leading-relaxed">
-        <b>SUPER SIGNALS</b> — تظهر تلقائياً حين يتفق <b>5 فريمات أو أكثر</b> (من 9) على الاتجاه <b>و</b>يكون على أحدها <b>3 من 4</b> محركات اندماج. الدخول فوراً، والمدة شمعة واحدة من أقصر فريم قوي. كل إشارة تُسجَّل وتُحسب نتيجتها بالسعر الحي.
-        <div className="text-amber-200/60 mt-1">يمسح {d?.state?.scannedPairs ?? "…"} زوجاً مفتوحاً كل 20 ثانية{d?.state?.lastRun ? ` · آخر مسح منذ ${Math.max(0, Math.round((now - d.state.lastRun) / 1000))} ث` : " · يبدأ الآن…"}</div>
+        <b>SUPER SIGNALS</b> — تظهر تلقائياً حين يتفق <b>5 فريمات أو أكثر</b> (من 9) على الاتجاه <b>و</b>يكون على أحدها <b>3 من 4</b> من محركات الاندماج الأساسية، مع عرض تأكيد الاستراتيجيات الأربع. الدخول فوراً، والمدة شمعة واحدة من أقصر فريم قوي.
+        <div className="mt-1 flex items-center gap-1 text-amber-200/90">{d?.telegram ? "✈️ تصل الإشارات مباشرة إلى بوت تلغرام." : "✈️ ربط تلغرام غير مفعّل (أضف TELEGRAM_BOT_TOKEN)."}</div>
+        <div className="text-amber-200/60 mt-1">يمسح {d?.state?.scannedPairs ?? "…"} زوجاً مفتوحاً كل 20 ثانية{d?.state?.lastRun ? ` · آخر مسح منذ ${Math.max(0, Math.round((now - d.state.lastRun) / 1000))} ث` : " · يبدأ الآن…"} · بلا حساب ربح/خسارة (تدخل بوقتك).</div>
       </div>
-      {st && (
-        <div className="grid grid-cols-3 gap-2 text-center">
-          <div className="rounded-xl bg-white/[0.04] border border-white/10 p-2"><div className="text-[10px] text-white/50">فوز SUPER</div><div className={`font-black ${st.winRate == null ? "" : st.winRate >= be ? "text-emerald-300" : "text-red-300"}`}>{st.winRate == null ? "—" : `${(st.winRate * 100).toFixed(1)}%`}</div><div className="text-[10px] text-white/40">التعادل {(be * 100).toFixed(1)}%</div></div>
-          <div className="rounded-xl bg-white/[0.04] border border-white/10 p-2"><div className="text-[10px] text-white/50">صفقات</div><div className="font-black">{st.wins + st.losses}</div><div className="text-[10px] text-white/40">ر{st.wins} · خ{st.losses}</div></div>
-          <div className="rounded-xl bg-white/[0.04] border border-white/10 p-2"><div className="text-[10px] text-white/50">أطول خسائر</div><div className="font-black text-amber-200">{st.maxLossStreak}</div><div className="text-[10px] text-white/40">متتالية</div></div>
-        </div>
-      )}
       {q.isLoading && <div className="flex justify-center py-8"><Loader2 className="w-6 h-6 animate-spin text-white/50" /></div>}
       {live.length > 0 && <div className="text-[12px] font-bold text-amber-300">إشارات حيّة الآن</div>}
       {live.map((x: any) => <Card key={x.tradeId} x={x} />)}
@@ -499,12 +519,14 @@ function SuperTab({ onPick }: { onPick: (pair: string, frame: string) => void })
   );
 }
 
+/** Signal log — the record of signals the bot gave (no win/loss: the user enters at their own time). */
 function TodayTab() {
   const [scope, setScope] = useState<"today" | "all">("today");
-  const q = trpc.tradingAnalysis.signalBotStats.useQuery({ scope }, { refetchInterval: 5000 });
+  const q = trpc.tradingAnalysis.signalBotLog.useQuery({ scope }, { refetchInterval: 15000 });
   const s = q.data as any;
-  const be = s?.breakevenWr ?? 0.5405;
-  const wrColor = s?.winRate == null ? "text-white" : s.winRate >= be ? "text-emerald-300" : "text-red-300";
+  const trades: Trade[] = s?.trades ?? [];
+  const providerTag = (p: string) => (p === "super" ? "SUPER" : p === "claude+gemini" ? "Claude+Gemini" : p === "claude" ? "Claude" : p === "gemini" ? "Gemini" : "فني");
+  const scoreOf = (t: Trade, key: string) => { const r = t.readings?.find(x => x.key === key); return r ? (parseInt(r.value, 10) || 0) : null; };
   return (
     <div className="space-y-3">
       <div className="flex gap-2">
@@ -515,85 +537,29 @@ function TodayTab() {
           </button>
         ))}
       </div>
+      <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-3 text-[12px] text-white/60 leading-relaxed">
+        سجل الإشارات التي أعطاها البوت — <b>بلا نسب ربح/خسارة</b>. أنت تدخل بوقتك الخاص (قد تدخل على فريم 3د بعد دقيقة أو دقيقتين)، فالإحصاء بزمن انتهاء ثابت لا يعبّر عن تداولك. استعمل الإشارة كدليل اتجاه ولحظة.
+      </div>
       {!s ? <div className="flex justify-center py-10"><Loader2 className="w-6 h-6 animate-spin text-white/50" /></div> : (
-        <>
-          <div className="grid grid-cols-2 gap-2">
-            <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-3">
-              <div className="text-[11px] text-white/50">نسبة الفوز</div>
-              <div className={`text-2xl font-black ${wrColor}`}>{s.winRate == null ? "—" : `${(s.winRate * 100).toFixed(1)}%`}</div>
-              <div className="text-[10px] text-white/40">التعادل {(be * 100).toFixed(2)}% · التعادل مسترد</div>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-3">
-              <div className="text-[11px] text-white/50">أطول سلسلة خسائر</div>
-              <div className="text-2xl font-black text-amber-200">{s.maxLossStreak}</div>
-              <div className="text-[10px] text-white/40">الحالية: {s.currentLossStreak}</div>
-            </div>
-          </div>
-          <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-3 grid grid-cols-5 text-center text-[12px]">
-            <div><div className="text-white/50">صفقات</div><div className="font-bold">{s.trades}</div></div>
-            <div><div className="text-white/50">ربح</div><div className="font-bold text-emerald-300">{s.wins}</div></div>
-            <div><div className="text-white/50">خسارة</div><div className="font-bold text-red-300">{s.losses}</div></div>
-            <div><div className="text-white/50">تعادل</div><div className="font-bold">{s.ties}</div></div>
-            <div><div className="text-white/50">مفتوحة</div><div className="font-bold">{s.open}</div></div>
-          </div>
-          {s.trades > 0 && s.trades < 100 && (
-            <p className="text-[11px] text-amber-200/80 leading-relaxed">العيّنة صغيرة ({s.trades} صفقة): أي نسبة دون ~100 إشارة مسجّلة لا تكفي للحكم على البوت.</p>
-          )}
-          {(s.byModels ?? []).some((x: any) => x.trades > 0) && (
-            <div className="rounded-2xl border border-sky-400/20 bg-sky-500/[0.05] p-3">
-              <div className="text-[12px] text-white/60 mb-2">Claude + Gemini — هل يرفع اتفاقهما الدقة؟</div>
-              <div className="grid grid-cols-2 gap-2 text-center">
-                {s.byModels.filter((x: any) => x.trades > 0).map((x: any) => (
-                  <div key={x.label} className="rounded-lg bg-black/30 p-2">
-                    <div className="text-[10px] text-white/50">{x.label}</div>
-                    <div className={`font-bold ${x.winRate == null ? "" : x.winRate >= be ? "text-emerald-300" : "text-red-300"}`}>{x.winRate == null ? "—" : `${(x.winRate * 100).toFixed(1)}%`}</div>
-                    <div className="text-[10px] text-white/40">{x.trades} صفقة</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-          {(s.byStrength ?? []).some((x: any) => x.trades > 0) && (
-            <div className="rounded-2xl border border-violet-400/20 bg-violet-500/[0.05] p-3">
-              <div className="text-[12px] text-white/60 mb-2">حسب قوة الاندماج — هل الإشارات القوية أدق فعلاً؟</div>
-              <div className="grid grid-cols-3 gap-2 text-center">
-                {s.byStrength.map((x: any) => (
-                  <div key={x.label} className="rounded-lg bg-black/30 p-2">
-                    <div className="text-[10px] text-white/50">{x.label}</div>
-                    <div className={`font-bold ${x.winRate == null ? "" : x.winRate >= be ? "text-emerald-300" : "text-red-300"}`}>{x.winRate == null ? "—" : `${(x.winRate * 100).toFixed(1)}%`}</div>
-                    <div className="text-[10px] text-white/40">{x.trades} صفقة</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-          {s.byFrame.length > 0 && (
-            <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-3">
-              <div className="text-[12px] text-white/60 mb-2">حسب الفريم</div>
-              <div className="flex flex-wrap gap-2">
-                {s.byFrame.map((f: any) => (
-                  <span key={f.frame} className="text-[12px] px-2 py-1 rounded-lg bg-black/30">
-                    {FRAME_LABEL[f.frame] ?? f.frame}: {f.winRate == null ? "—" : `${(f.winRate * 100).toFixed(0)}%`} ({f.trades})
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          <div className="space-y-1.5">
-            {s.recent.map((t: Trade) => (
+        <div className="space-y-1.5">
+          {trades.map((t: Trade) => {
+            const fcore = scoreOf(t, "f_score"), ccore = scoreOf(t, "c_score");
+            const up = t.direction === "HIGHER";
+            return (
               <div key={t.id} className="flex items-center gap-2 rounded-xl border border-white/5 bg-white/[0.03] px-3 py-2 text-[12px]">
-                {t.direction === "HIGHER" ? <TrendingUp className="w-4 h-4 text-emerald-400" /> : <TrendingDown className="w-4 h-4 text-red-400" />}
+                {up ? <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" /> : <TrendingDown className="w-4 h-4 text-red-400 shrink-0" />}
                 <span className="font-semibold">{t.pair}</span>
-                <span className="text-white/50">{FRAME_LABEL[t.frame] ?? t.frame} · {fmtDur(t.durationSec)}</span>
-                <span className="text-white/40 mr-auto">{new Date(t.entryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>
-                <span className={`font-bold ${t.status === "win" ? "text-emerald-300" : t.status === "loss" ? "text-red-300" : "text-white/60"}`}>
-                  {t.status === "win" ? "ربح" : t.status === "loss" ? "خسارة" : t.status === "tie" ? "تعادل" : t.status === "open" ? "جارية" : "ملغاة"}
-                </span>
+                <span className={`font-bold ${up ? "text-emerald-300" : "text-red-300"}`}>{up ? "صاعد" : "هابط"}</span>
+                <span className="text-white/45">{FRAME_LABEL[t.frame] ?? t.frame}</span>
+                {fcore != null && <span className="text-[10px] px-1 rounded bg-violet-500/20 text-violet-200">{fcore > 0 ? "+" : ""}{fcore}</span>}
+                {ccore != null && ccore !== 0 && <span className="text-[10px] px-1 rounded bg-sky-500/20 text-sky-200">ت{ccore > 0 ? "+" : ""}{ccore}</span>}
+                <span className="text-white/35 mr-auto text-[11px]">{providerTag(t.provider)}</span>
+                <span className="text-white/40 font-mono text-[11px]">{new Date(t.entryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>
               </div>
-            ))}
-            {s.recent.length === 0 && <div className="text-center text-[13px] text-white/40 py-6">لا صفقات بعد</div>}
-          </div>
-        </>
+            );
+          })}
+          {trades.length === 0 && <div className="text-center text-[13px] text-white/40 py-6">لا إشارات بعد</div>}
+        </div>
       )}
     </div>
   );
@@ -602,7 +568,7 @@ function TodayTab() {
 export default function SignalBot() {
   const [tab, setTab] = useState<"signal" | "super" | "scan" | "today">("signal");
   const [preset, setPreset] = useState<Preset>(null);
-  const title = useMemo(() => (tab === "signal" ? "الإشارة" : tab === "super" ? "SUPER SIGNALS" : tab === "scan" ? "فرص الآن" : "سجل النتائج"), [tab]);
+  const title = useMemo(() => (tab === "signal" ? "الإشارة" : tab === "super" ? "SUPER SIGNALS" : tab === "scan" ? "فرص الآن" : "سجل الإشارات"), [tab]);
   const pick = (pair: string, frame: string) => { setPreset(p => ({ pair, frame, n: (p?.n ?? 0) + 1 })); setTab("signal"); };
   // Browser auto-translate (Chrome/Google Translate) rewrites text nodes behind React's back;
   // the next live update (countdown, result, readings) then crashes with
@@ -643,7 +609,7 @@ export default function SignalBot() {
       </main>
       <nav className="fixed bottom-0 inset-x-0 bg-[#0b0b0d]/95 backdrop-blur border-t border-white/5" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
         <div className="max-w-md mx-auto grid grid-cols-4 h-16">
-          {([["signal", "الإشارة", Zap], ["super", "SUPER", Sparkles], ["scan", "فرص الآن", Radio], ["today", "اليوم", CalendarDays]] as const).map(([k, label, Icon]) => (
+          {([["signal", "الإشارة", Zap], ["super", "SUPER", Sparkles], ["scan", "فرص الآن", Radio], ["today", "السجل", CalendarDays]] as const).map(([k, label, Icon]) => (
             <button key={k} onClick={() => setTab(k)} className={`flex flex-col items-center justify-center gap-1 text-[12px] ${tab === k ? "text-orange-400" : "text-white/50"}`}>
               <Icon className="w-5 h-5" />{label}
             </button>

@@ -17,7 +17,7 @@ import { technicalVerdict as unifiedVerdict, aiDecisionGates, type VerdictInput 
 import { aiConsensus, aiLevelsProblem, MIN_AI_ANSWERS, type AiConsensus } from "./ai-consensus";
 import { computeMarketReading, readingText, intervalSeconds, type MarketReading } from "./market-reading";
 import { OTC_PAIRS, startQuotexFeed, quotexStatus, bridgeTokenFor, otcPairsState } from "./quotex-feed";
-import { analyzeSignal, getSignalTrade, signalStats, scanOpportunities, superSignals, CRYPTO_PAIRS, BOT_PAIRS, BOT_FRAMES, BREAKEVEN_WR as BOT_BREAKEVEN_WR, type BotFrame } from "./signal-bot";
+import { analyzeSignal, getSignalTrade, signalLog, scanOpportunities, superSignals, CRYPTO_PAIRS, BOT_PAIRS, BOT_FRAMES, BREAKEVEN_WR as BOT_BREAKEVEN_WR, type BotFrame } from "./signal-bot";
 import { decide, type TechDecision } from "./tech-decision";
 import { buildProReport, proReportText, ADJACENT_TF, TF_LABEL, type ProReport } from "./pro-analysis";
 import { fxSpread } from "./fx-sim";
@@ -3488,9 +3488,9 @@ const root = document.getElementById('root');`;
         catch (e: any) { throw new TRPCError({ code: "BAD_REQUEST", message: e?.message || "تعذّر المسح" }); }
       }),
     signalBotSuper: tradingProcedure.query(async () => superSignals()),
-    signalBotStats: tradingProcedure
+    signalBotLog: tradingProcedure
       .input(z.object({ scope: z.enum(["today", "all"]).default("today") }))
-      .query(async ({ ctx, input }) => signalStats(ctx.user.id, input.scope)),
+      .query(async ({ ctx, input }) => signalLog(ctx.user.id, input.scope)),
 
     // ── Fetch Economic News (ForexFactory calendar) ─────────────
     economicNews: protectedProcedure.query(async () => {

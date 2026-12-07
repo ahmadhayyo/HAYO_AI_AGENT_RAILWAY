@@ -168,7 +168,10 @@ function rsiLastW(c: number[], n: number): number {
   return 100 - 100 / (1 + au / (ad === 0 ? 1e-12 : ad));
 }
 export interface FusionVote { key: string; label: string; vote: -1 | 0 | 1; detail: string; measured: string }
-export function fusionEngines(b: Bar[]): { votes: FusionVote[]; score: number } {
+// frameSec tunes SENSITIVITY only: seconds frames (<60s) are unmeasured and noisier, so their
+// extreme/push triggers are relaxed to react faster. 1m/5m (>=60s) keep the EXACT measured thresholds.
+export function fusionEngines(b: Bar[], frameSec = 60): { votes: FusionVote[]; score: number } {
+  const micro = frameSec < 60;
   const n = b.length; const votes: FusionVote[] = [];
   const last = b[n - 1];
   const flat = !last || last.h === last.l || n < 60;
@@ -183,19 +186,22 @@ export function fusionEngines(b: Bar[]): { votes: FusionVote[]; score: number } 
   const pairs = [[0, 1], [0, 2], [1, 2], [1, 3], [2, 3], [2, 4], [3, 4]];
   let cu = 0, cd = 0;
   for (const [a, z] of pairs) { const d0 = E[a][n - 2] - E[z][n - 2], d1 = E[a][n - 1] - E[z][n - 1]; if (d0 <= 0 && d1 > 0) cu++; if (d0 >= 0 && d1 < 0) cd++; }
-  const e1b = flat ? 0 : cu >= 3 ? 1 : cd >= 3 ? -1 : 0;
+  const crossMin = micro ? 2 : 3;                                  // seconds frames: 2 simultaneous crosses already matter
+  const e1b = flat ? 0 : cu >= crossMin ? 1 : cd >= crossMin ? -1 : 0;
   votes.push({ key: "f_cross", label: "تقاطعات متزامنة لمتوسطات سريعة", vote: (-e1b) as -1 | 0 | 1,
     detail: e1b ? `${e1b > 0 ? cu : cd} تقاطعات ${e1b > 0 ? "صاعدة" : "هابطة"} على نفس الشمعة ← ارتداد` : `تقاطعات: ${cu} صاعد / ${cd} هابط`, measured: "ارتداد ≈51.2–51.8%" });
-  // E2 RSI 2/3/5/7 all extreme -> reversal
+  // E2 RSI 2/3/5/7 all extreme -> reversal (micro frames: slightly looser bands so they fire in fast moves)
   const r = [2, 3, 5, 7].map(k => rsiLastW(c, k));
-  const e2 = flat ? 0 : r[0] < 5 && r[1] < 10 && r[2] < 20 && r[3] < 25 ? 1 : r[0] > 95 && r[1] > 90 && r[2] > 80 && r[3] > 75 ? -1 : 0;
+  const lo = micro ? [10, 15, 25, 30] : [5, 10, 20, 25], hi = micro ? [90, 85, 75, 70] : [95, 90, 80, 75];
+  const e2 = flat ? 0 : r[0] < lo[0] && r[1] < lo[1] && r[2] < lo[2] && r[3] < lo[3] ? 1 : r[0] > hi[0] && r[1] > hi[1] && r[2] > hi[2] && r[3] > hi[3] ? -1 : 0;
   votes.push({ key: "f_rsi", label: "اندماج RSI 2/3/5/7", vote: e2 as -1 | 0 | 1,
     detail: `${r.map(x => x.toFixed(0)).join(" / ")}${e2 > 0 ? " ← تشبع بيعي جماعي" : e2 < 0 ? " ← تشبع شرائي جماعي" : ""}`, measured: "≈51.4–55.2%" });
   // E4b trend power: signed body / ATR(EMA14 of TR) over 10 candles > 4 -> fade the push
   const tr = b.map((x, i) => i === 0 ? x.h - x.l : Math.max(x.h - x.l, Math.abs(x.h - b[i - 1].c), Math.abs(x.l - b[i - 1].c)));
   const A = emaSeries(tr, 14);
   let tp = 0; for (let i = Math.max(0, n - 10); i < n; i++) tp += A[i] > 0 ? (b[i].c - b[i].o) / A[i] : 0;
-  const e4 = flat ? 0 : tp > 4 ? 1 : tp < -4 ? -1 : 0;
+  const pushMin = micro ? 3 : 4;                                   // seconds frames: a 3-ATR push is already an over-extension
+  const e4 = flat ? 0 : tp > pushMin ? 1 : tp < -pushMin ? -1 : 0;
   votes.push({ key: "f_power", label: "قوة ضغط الاتجاه (10 شموع)", vote: (-e4) as -1 | 0 | 1,
     detail: `${tp >= 0 ? "+" : ""}${tp.toFixed(1)} ATR${e4 ? " ← دفع مفرط، ارتداد" : ""}`, measured: "ارتداد ≈52.4–53.5%" });
   // Info only (measured no edge either way): Stochastic 5/8/14 fusion
@@ -205,6 +211,104 @@ export function fusionEngines(b: Bar[]): { votes: FusionVote[]; score: number } 
     detail: `${ks.map(x => x.toFixed(0)).join(" / ")} (معلومة — قيس بلا أفضلية)`, measured: "≈49–51%" });
   const score = votes.reduce((a, v) => a + v.vote, 0);
   return { votes, score };
+}
+
+// ── Confluence layer (NEW) ──────────────────────────────────────────────────
+// Four strategies that are INDEPENDENT of the measured core 4 (so they add real
+// information instead of restating the EMAs). They are logic-based microstructure
+// reads — NOT separately back-measured — so they refine confidence and context and
+// feed the AI, but they never replace the core fusion score (SUPER's "3/4" rule
+// still means 3 of the 4 measured engines). Each votes for the DIRECTION (+1 = صاعد).
+//   c_bb  : Bollinger(20,2) stretch — a close at/through a band fades back to the mean.
+//   c_div : regular RSI(14) divergence over the last ~22 bars (price extreme, RSI not).
+//   c_rej : rejection wick (pin bar) at a local 20-bar extreme.
+//   c_run : candle exhaustion — >= 5 same-colour candles in a row fade.
+const smaLast = (c: number[], n: number) => { const s = c.slice(-n); return s.reduce((a, x) => a + x, 0) / s.length; };
+const stdevLast = (c: number[], n: number) => { const s = c.slice(-n); const m = s.reduce((a, x) => a + x, 0) / s.length; return Math.sqrt(s.reduce((a, x) => a + (x - m) ** 2, 0) / s.length); };
+function rsiSeriesW(c: number[], n: number): number[] {
+  const out = new Array(c.length).fill(50); let au = 0, ad = 0;
+  for (let i = 1; i < c.length; i++) { const d = c[i] - c[i - 1]; au = (au * (n - 1) + Math.max(d, 0)) / n; ad = (ad * (n - 1) + Math.max(-d, 0)) / n; out[i] = 100 - 100 / (1 + au / (ad === 0 ? 1e-12 : ad)); }
+  return out;
+}
+// Frame tiers — small frames (seconds, 1m, 2m) are noisier and move faster, so they get
+// SHORTER, more sensitive windows and tighter triggers; larger frames keep standard values.
+export type FrameTier = "micro" | "small" | "normal";
+export const frameTier = (sec: number): FrameTier => (sec < 60 ? "micro" : sec <= 120 ? "small" : "normal");
+interface ConfParams { bbN: number; bbK: number; divW: number; runMin: number; wick: number; divGap: number }
+const confParams = (tier: FrameTier): ConfParams =>
+  tier === "micro" ? { bbN: 14, bbK: 1.8, divW: 14, runMin: 4, wick: 0.50, divGap: 1.5 }
+    : tier === "small" ? { bbN: 16, bbK: 1.9, divW: 18, runMin: 4, wick: 0.52, divGap: 2 }
+      : { bbN: 20, bbK: 2.0, divW: 22, runMin: 5, wick: 0.55, divGap: 3 };
+
+export interface ConfluenceSig { key: string; label: string; vote: -1 | 0 | 1; detail: string }
+export function confluenceEngines(b: Bar[], frameSec = 60): { signals: ConfluenceSig[]; net: number } {
+  const p = confParams(frameTier(frameSec));
+  const n = b.length, sigs: ConfluenceSig[] = [];
+  const last = b[n - 1], c = b.map(x => x.c);
+  const flat = !last || n < p.bbN || last.h === last.l;
+  // c_bb — Bollinger stretch (window/σ tighter on small frames)
+  {
+    let vote: -1 | 0 | 1 = 0, detail = "داخل النطاق";
+    if (!flat) {
+      const m = smaLast(c, p.bbN), sd = stdevLast(c, p.bbN) || 1e-12, up = m + p.bbK * sd, lo = m - p.bbK * sd;
+      const pb = (last.c - lo) / (up - lo);                       // %b
+      if (last.c >= up) { vote = -1; detail = `فوق النطاق العلوي (%b ${(pb * 100).toFixed(0)}) ← ارتداد هابط`; }
+      else if (last.c <= lo) { vote = 1; detail = `تحت النطاق السفلي (%b ${(pb * 100).toFixed(0)}) ← ارتداد صاعد`; }
+      else detail = `%b ${(pb * 100).toFixed(0)}`;
+    }
+    sigs.push({ key: "c_bb", label: `بولينجر (${p.bbN},${p.bbK})`, vote, detail });
+  }
+  // c_div — RSI divergence (shorter RSI + window on small frames for faster response)
+  {
+    let vote: -1 | 0 | 1 = 0, detail = "لا دايفرجنس";
+    const rsN = frameTier(frameSec) === "micro" ? 7 : frameTier(frameSec) === "small" ? 9 : 14;
+    const W = Math.min(p.divW, n);
+    if (W >= 10) {
+      const seg = b.slice(-W), rs = rsiSeriesW(c, rsN).slice(-W), h = Math.floor(W / 2);
+      const amax = (a: number[]) => a.reduce((bi, v, i) => (v > a[bi] ? i : bi), 0);
+      const amin = (a: number[]) => a.reduce((bi, v, i) => (v < a[bi] ? i : bi), 0);
+      const hiA = amax(seg.slice(0, h).map(x => x.h)), hiB = h + amax(seg.slice(h).map(x => x.h));
+      const loA = amin(seg.slice(0, h).map(x => x.l)), loB = h + amin(seg.slice(h).map(x => x.l));
+      if (seg[hiB].h > seg[hiA].h && rs[hiB] < rs[hiA] - p.divGap) { vote = -1; detail = `قمة أعلى وRSI${rsN} أدنى (${rs[hiA].toFixed(0)}→${rs[hiB].toFixed(0)}) ← دايفرجنس هابط`; }
+      else if (seg[loB].l < seg[loA].l && rs[loB] > rs[loA] + p.divGap) { vote = 1; detail = `قاع أدنى وRSI${rsN} أعلى (${rs[loA].toFixed(0)}→${rs[loB].toFixed(0)}) ← دايفرجنس صاعد`; }
+    }
+    sigs.push({ key: "c_div", label: "دايفرجنس RSI", vote, detail });
+  }
+  // c_rej — rejection wick at a local extreme
+  {
+    let vote: -1 | 0 | 1 = 0, detail = "لا ذيل رفض";
+    if (!flat) {
+      const range = last.h - last.l, body = Math.abs(last.c - last.o);
+      const upper = last.h - Math.max(last.o, last.c), lower = Math.min(last.o, last.c) - last.l;
+      const w = b.slice(-Math.min(20, n)), hi = Math.max(...w.map(x => x.h)), lo = Math.min(...w.map(x => x.l));
+      if (range > 0 && upper > p.wick * range && upper > 2 * body && last.h >= hi - 1e-12) { vote = -1; detail = "ذيل علوي يرفض القمة ← هابط"; }
+      else if (range > 0 && lower > p.wick * range && lower > 2 * body && last.l <= lo + 1e-12) { vote = 1; detail = "ذيل سفلي يرفض القاع ← صاعد"; }
+    }
+    sigs.push({ key: "c_rej", label: "ذيل الرفض (Pin)", vote, detail });
+  }
+  // c_run — consecutive same-colour exhaustion (fewer candles trigger it on small frames)
+  {
+    let vote: -1 | 0 | 1 = 0, cnt = 0, detail = "لا تتابع";
+    if (!flat) {
+      const col = (x: Bar) => Math.sign(x.c - x.o), k = col(last);
+      if (k !== 0) { cnt = 1; for (let i = n - 2; i >= 0 && col(b[i]) === k; i--) cnt++; }
+      if (cnt >= p.runMin) { vote = (k > 0 ? -1 : 1) as -1 | 1; detail = `${cnt} شموع ${k > 0 ? "خضراء" : "حمراء"} متتالية ← إرهاق، ارتداد`; }
+      else detail = `${cnt} متتالية`;
+    }
+    sigs.push({ key: "c_run", label: "إرهاق التتابع", vote, detail });
+  }
+  return { signals: sigs, net: sigs.reduce((a, s) => a + s.vote, 0) };
+}
+
+/** Volatility regime filter: flags a market too flat to trade (dead ticks / squeeze). */
+export function volRegime(b: Bar[]): { flat: boolean; detail: string } {
+  const n = b.length;
+  if (n < 30) return { flat: false, detail: "" };
+  const a = atr(b, 14), rng = b.slice(-20);
+  const avgBody = rng.reduce((s, x) => s + Math.abs(x.c - x.o), 0) / rng.length;
+  const span = Math.max(...rng.map(x => x.h)) - Math.min(...rng.map(x => x.l));
+  const flat = a > 0 && avgBody < a * 0.25 && span < a * 3;         // tiny bodies + narrow 20-bar span
+  return { flat, detail: flat ? "سوق هادئ جداً (أجسام صغيرة) — جودة أقل" : "تقلّب طبيعي" };
 }
 
 function sessionNow(d = new Date()): { name: string; liquid: boolean } {
@@ -271,15 +375,6 @@ async function getTrade(userId: number, id: number): Promise<BotTrade | null> {
   const t = mem.find(x => x.id === id && (x as any).userId === userId);
   return t ? { ...t } : null;
 }
-async function saveResult(id: number, exitPrice: number | null, status: BotTrade["status"], approx: boolean): Promise<void> {
-  if (db) {
-    await db.execute(sql`UPDATE "signalBotTrades" SET "exitPrice" = ${exitPrice}, "status" = ${status}, "approx" = ${approx}
-      WHERE "id" = ${id} AND "status" = 'open'`);
-    return;
-  }
-  const t = mem.find(x => x.id === id);
-  if (t && t.status === "open") { t.exitPrice = exitPrice; t.status = status; t.approx = approx; }
-}
 async function listTrades(userId: number, sinceMs: number): Promise<BotTrade[]> {
   if (db) {
     await ensureSchema();
@@ -289,35 +384,15 @@ async function listTrades(userId: number, sinceMs: number): Promise<BotTrade[]> 
   return mem.filter(x => (x as any).userId === userId && x.entryAt >= sinceMs).map(x => ({ ...x }));
 }
 
-// ── settlement: the real tick at the exact expiry ───────────────────────────
-async function settle(t: BotTrade): Promise<BotTrade> {
-  if (t.status !== "open" || Date.now() < t.expiryAt) return t;
-  const symbol = BOT_PAIRS[t.pair];
-  let exit: number | null = null, approx = false;
-  const tk = tickAt(symbol, t.expiryAt);
-  if (tk && t.expiryAt - tk.at <= 10_000 && tk.at >= t.entryAt) exit = tk.bid;
-  if (exit === null) {
-    const live = liveTick(symbol);
-    if (live && live.at - t.expiryAt <= 5_000) exit = live.price;
-    else {
-      // missed the exact moment (server restart / feed gap): best available price, flagged
-      const rt = await fetchRealtimePrice(symbol, { skipTwelveData: true }).catch(() => null);
-      if (rt && Date.now() - t.expiryAt < 30 * 60_000) { exit = rt.price; approx = true; }
-    }
-  }
-  if (exit === null) { await saveResult(t.id, null, "void", true); return { ...t, status: "void", approx: true }; }
-  const pip = pipOf(t.pair) / 10;                       // half-pipette tolerance for float noise
-  const d = exit - t.entry;
-  const status: BotTrade["status"] = Math.abs(d) < pip * 0.05 ? "tie" : (d > 0) === (t.direction === "HIGHER") ? "win" : "loss";
-  await saveResult(t.id, exit, status, approx);
-  return { ...t, exitPrice: exit, status, approx };
-}
+// Win/loss settlement was removed on the owner's request: the owner enters at a time of their own
+// choosing (e.g. a 3-minute signal entered after 1/2/5 minutes), so a fixed-expiry verdict and its
+// statistics are misleading. Signals are journaled as a LOG only — no win/loss, no streaks, no rates.
 
 // ── analysis ────────────────────────────────────────────────────────────────
 export interface BotAnalysis {
   trade: BotTrade; pairLabel: string; frameLabel: string; decimals: number; price: number;
   levels: { price: number; side: "support" | "resistance"; tf: string; tier: string }[];
-  spark: number[]; breakevenWr: number; aiUsed: boolean; fusionScore: number;
+  spark: number[]; breakevenWr: number; aiUsed: boolean; fusionScore: number; confluenceNet: number;
 }
 
 export async function analyzeSignal(userId: number, pair: string, frame: BotFrame, durationBy: "frame" | "ai"): Promise<BotAnalysis> {
@@ -432,16 +507,29 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   // deterministic fallback score (also shown to the AI)
   const W: Record<string, number> = { trend: 1, level: 1, move: 0.5, momentum: 1, session: 0, ema: 1, atLevel: 1.5, rsi: 1 };
   const score = R.reduce((a, x) => a + W[x.key] * x.lean, 0);
-  // Measured fusion decides first (reversal engines); the context score only breaks a 0-0 tie.
-  const fusion = fusionEngines(bars);
+  // Measured fusion (core 4) decides first; the confluence layer confirms/filters; context breaks ties.
+  const tier = frameTier(frameSec);
+  const fusion = fusionEngines(bars, frameSec);
+  const conf = confluenceEngines(bars, frameSec);
+  const reg = volRegime(bars);
   const strength = Math.abs(fusion.score);
   const fusionDir = fusion.score > 0 ? "HIGHER" : fusion.score < 0 ? "LOWER" : null;
+  const cDir = conf.net > 0 ? "HIGHER" : conf.net < 0 ? "LOWER" : null;
   const lastBar = bars[bars.length - 1];
-  let direction: "HIGHER" | "LOWER" = fusionDir ?? (score > 0 ? "HIGHER" : score < 0 ? "LOWER" : (lastBar.c >= lastBar.o ? "LOWER" : "HIGHER"));
-  const measuredTxt = strength >= 2 ? "تلاقي قوي — مقاس ≈51–53%" : strength === 1 ? "تلاقي ضعيف — مقاس ≈51%" : "لا تلاقي — ≈50%";
-  let candles = 1, confidence = strength >= 2 ? 62 : strength === 1 ? 56 : 51, reason = `قرار فني: ${fusionDir ? `محركات الاندماج ${fusion.score > 0 ? "+" : ""}${fusion.score}` : "لا تلاقي — مجموع القراءات"} (لم يتوفر رد الذكاء الاصطناعي)`, provider = "technical", aiUsed = false;
+  let direction: "HIGHER" | "LOWER" = fusionDir ?? cDir ?? (score > 0 ? "HIGHER" : score < 0 ? "LOWER" : (lastBar.c >= lastBar.o ? "LOWER" : "HIGHER"));
+  const agreeWith = (d: "HIGHER" | "LOWER", net: number) => (d === "HIGHER" ? Math.max(0, net) : Math.max(0, -net));
+  const cAgree = agreeWith(direction, conf.net), cConflict = agreeWith(direction === "HIGHER" ? "LOWER" : "HIGHER", conf.net);
+  const measuredTxt = strength >= 2 ? "تلاقي قوي — مقاس ≈51–53%" : strength === 1 ? "تلاقي ضعيف — مقاس ≈51%" : "لا تلاقي أساسي — ≈50%";
+  const tierTxt = tier === "micro" ? "فريم ثوانٍ — حساسية عالية (قيم أقصر، عتبات أضيق)" : tier === "small" ? "فريم صغير 1–2د — حساسية مرفوعة" : "فريم عادي — قيم قياسية";
+  let candles = 1, aiUsed = false, provider = "technical";
+  let confidence = Math.max(50, Math.round(Math.min(78, 50 + strength * 3 + cAgree * 2 - cConflict * 2 - (reg.flat ? 6 : 0))));
+  let reason = `قرار فني: الاندماج الأساسي ${fusion.score > 0 ? "+" : ""}${fusion.score}/4${cDir ? ` + تأكيد ${conf.net > 0 ? "+" : ""}${conf.net}/4 (${cDir === direction ? "موافق" : "معاكس"})` : ""}${reg.flat ? " — سوق هادئ" : ""} (بلا رد ذكاء اصطناعي)`;
   for (const v of fusion.votes) R.push({ key: v.key, label: v.label, value: v.detail, lean: v.vote });
-  R.push({ key: "f_score", label: "قوة الاندماج", value: `${fusion.score > 0 ? "+" : ""}${fusion.score} من 4 — ${measuredTxt}`, lean: (Math.sign(fusion.score) as -1 | 0 | 1) });
+  R.push({ key: "f_score", label: "قوة الاندماج الأساسي", value: `${fusion.score > 0 ? "+" : ""}${fusion.score} من 4 — ${measuredTxt}`, lean: (Math.sign(fusion.score) as -1 | 0 | 1) });
+  for (const s of conf.signals) R.push({ key: s.key, label: s.label, value: s.detail, lean: s.vote });
+  R.push({ key: "c_score", label: "تأكيد الاستراتيجيات", value: `${conf.net > 0 ? "+" : ""}${conf.net} من 4 — ${cDir ? (cDir === direction ? "يؤكد الاتجاه" : "يعاكس الاتجاه، حذر") : "محايد"}`, lean: (Math.sign(conf.net) as -1 | 0 | 1) });
+  R.push({ key: "regime", label: "حالة التقلّب", value: reg.detail, lean: 0 });
+  R.push({ key: "tier", label: "حساسية الفريم", value: tierTxt, lean: 0 });
 
   // Claude + Gemini decide in parallel (always a direction); the measured fusion breaks a disagreement
   {
@@ -453,7 +541,10 @@ MEASURED FACTS (real data, 23 pairs, out-of-sample) — weigh them above textboo
 - The "fusion score" below already applies that: each engine votes for the REVERSAL. Score +2..+4 / -2..-4 (strong) won about 51-53% out of sample; 0 is a coin flip.
 - Higher-timeframe trend, EMA50/200 and "price at level" showed no measurable edge at these expiries; use them only as context.
 - Break-even at the broker's 85% payout is 54.05%; nothing here reaches it alone, so do not invent certainty.
-Default to the fusion direction when |score| >= 2; deviate only with a concrete reason visible in the candles.
+CONFLUENCE LAYER (NEW, logic-based, not separately measured) — four independent reads that CONFIRM or WARN, they do not override the core: Bollinger stretch, RSI divergence, rejection wick, candle-exhaustion. When the confluence net agrees with the core, conviction is higher; when it conflicts, be cautious.
+FRAME SENSITIVITY: this is a ${tier === "micro" ? "MICRO (seconds)" : tier === "small" ? "SMALL (1-2 min)" : "NORMAL (>=3 min)"} frame. ${tier !== "normal" ? "Small/seconds frames are faster and noisier: the periods and thresholds were tightened for sensitivity; treat single-candle noise with care and lean on the confluence confirmation." : "Standard periods apply."}
+VOLATILITY: ${reg.flat ? "market is VERY FLAT right now — low-quality conditions, prefer caution." : "normal volatility."}
+Default to the core fusion direction when |score| >= 2 and the confluence does not strongly conflict; deviate only with a concrete reason visible in the candles.
 Reply with JSON only: {"direction":"HIGHER"|"LOWER","candles":1-7,"confidence":50-95,"reason":"one or two short sentences in Arabic"}`;
     const lastBars = bars.slice(-20).map(b => `${b.o.toFixed(dec)} ${b.h.toFixed(dec)} ${b.l.toFixed(dec)} ${b.c.toFixed(dec)}`).join("\n");
     const lv = (mr?.levels ?? []).map(l => `${l.side} ${l.tf} ${l.price.toFixed(dec)} tier ${l.tier} (${((l.price - px) / pip).toFixed(1)} pips)`).join("\n") || "none near";
@@ -461,8 +552,11 @@ Reply with JSON only: {"direction":"HIGHER"|"LOWER","candles":1-7,"confidence":5
 Readings:
 ${R.map(x => `- ${x.label}: ${x.value} (lean ${x.lean})`).join("\n")}
 Context score (textbook leans, + = higher; measured ~50%): ${score.toFixed(1)}
-FUSION SCORE (measured reversal engines, + = higher): ${fusion.score} of 4
+CORE FUSION SCORE (measured reversal engines, + = higher): ${fusion.score} of 4
 ${fusion.votes.map(v => `- ${v.key}: vote ${v.vote} — ${v.detail}`).join("\n")}
+CONFLUENCE NET (logic-based confirmation, + = higher): ${conf.net} of 4
+${conf.signals.map(s => `- ${s.key}: vote ${s.vote} — ${s.detail}`).join("\n")}
+Volatility regime: ${reg.detail}
 Levels:
 ${lv}
 Last 20 closed ${frame} candles (O H L C, oldest first):
@@ -561,12 +655,13 @@ ${lastBars}`;
   };
   const id = await insertTrade(userId, base);
   const trade: BotTrade = { ...base, id };
-  setTimeout(() => { void settle(trade).catch(e => console.warn("[SignalBot] settle:", e?.message)); }, durationSec * 1000 + 800);
+  // No win/loss settlement: the user enters at a time of their own choosing, so a fixed-expiry
+  // verdict is misleading. The signal is journaled for the log only.
 
   return {
     trade, pairLabel: symbol, frameLabel: frame, decimals: dec, price: entry,
     levels: (mr?.levels ?? []).map(l => ({ price: l.price, side: l.side, tf: l.tf, tier: l.tier })),
-    spark: closes.slice(-40), breakevenWr: BREAKEVEN_WR, aiUsed, fusionScore: fusion.score,
+    spark: closes.slice(-40), breakevenWr: BREAKEVEN_WR, aiUsed, fusionScore: fusion.score, confluenceNet: conf.net,
   };
 }
 
@@ -574,6 +669,7 @@ ${lastBars}`;
 export interface ScanRow {
   pair: string; label: string; score: number; direction: "HIGHER" | "LOWER" | null;
   votes: { key: string; vote: number; detail: string }[]; price: number | null; decimals: number; barTime: number;
+  conf: number; conviction: number; confVotes: { key: string; vote: number; detail: string }[]; flat: boolean;
 }
 export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number; fxClosed: boolean; warmingUp: number }
 const scanCache = new Map<string, ScanResult>();
@@ -606,75 +702,38 @@ export async function scanOpportunities(frame: BotFrame): Promise<ScanResult> {
     try {
       const bars = await frameBars(pair, frame);
       if (bars.length < 60) { errors++; if (sec < 60 && bars.length > 0) warming++; return null; }
-      const f = fusionEngines(bars);
+      const f = fusionEngines(bars, sec), cf = confluenceEngines(bars, sec), reg = volRegime(bars);
       const live = liveTick(BOT_PAIRS[pair]);
+      const dir = f.score > 0 ? 1 : f.score < 0 ? -1 : 0;
+      const cAgree = dir === 0 ? 0 : Math.sign(cf.net) === dir ? Math.min(Math.abs(cf.net), 2) : 0;
+      const conviction = Math.abs(f.score) + cAgree * 0.5 - (reg.flat ? 0.5 : 0);   // core first, confirmation nudges
       return {
         pair, label: BOT_PAIRS[pair], score: f.score, direction: f.score > 0 ? "HIGHER" : f.score < 0 ? "LOWER" : null,
         votes: f.votes.filter(v => v.key !== "f_stoch").map(v => ({ key: v.key, vote: v.vote, detail: v.detail })),
+        confVotes: cf.signals.map(s => ({ key: s.key, vote: s.vote, detail: s.detail })), conf: cf.net, conviction, flat: reg.flat,
         price: live?.price ?? bars[bars.length - 1].c, decimals: decimalsOf(pair), barTime: bars[bars.length - 1].t,
       };
     } catch { errors++; return null; }
   }));
   const out: ScanResult = {
     frame, at: now, strongMin: 2, errors, fxClosed, warmingUp: warming,
-    rows: rows.filter((r): r is ScanRow => !!r).sort((a, b) => Math.abs(b.score) - Math.abs(a.score) || a.pair.localeCompare(b.pair)),
+    rows: rows.filter((r): r is ScanRow => !!r).sort((a, b) => b.conviction - a.conviction || Math.abs(b.score) - Math.abs(a.score) || a.pair.localeCompare(b.pair)),
   };
   scanCache.set(frame, out);
   return out;
 }
 
-/** One trade (settled lazily if its timer was missed). */
+/** One journaled signal (no settlement). */
 export async function getSignalTrade(userId: number, id: number): Promise<BotTrade | null> {
-  const t = await getTrade(userId, id);
-  if (!t) return null;
-  return t.status === "open" && Date.now() >= t.expiryAt + 1500 ? settle(t) : t;
+  return getTrade(userId, id);
 }
 
-export interface BotStats {
-  trades: number; wins: number; losses: number; ties: number; voids: number; open: number;
-  winRate: number | null; maxLossStreak: number; currentLossStreak: number; breakevenWr: number; payout: number;
-  byFrame: { frame: string; trades: number; wins: number; winRate: number | null }[];
-  byStrength: { label: string; trades: number; wins: number; winRate: number | null }[];
-  byModels: { label: string; trades: number; wins: number; winRate: number | null }[];
-  recent: BotTrade[];
-}
-
-/** |fusion score| journaled with the trade (null for trades made before the fusion engines). */
-function fusionStrength(t: BotTrade): number | null {
-  const r = t.readings.find(x => x.key === "f_score");
-  if (!r) return null;
-  const v = parseInt(r.value, 10);
-  return isFinite(v) ? Math.abs(v) : null;
-}
-
-/** Today's (UTC) journal + all-time summary for the user. */
-export async function signalStats(userId: number, scope: "today" | "all"): Promise<BotStats> {
+export interface SignalLog { since: number; trades: BotTrade[]; breakevenWr: number }
+/** Signal LOG (no win/loss stats) — a record of the signals the bot gave, newest first. */
+export async function signalLog(userId: number, scope: "today" | "all"): Promise<SignalLog> {
   const since = scope === "today" ? new Date(new Date().toISOString().slice(0, 10) + "T00:00:00Z").getTime() : 0;
-  let list = await listTrades(userId, since);
-  const late = list.filter(t => t.status === "open" && Date.now() >= t.expiryAt + 1500);
-  if (late.length) { const done = await Promise.all(late.map(settle)); const m = new Map(done.map(t => [t.id, t])); list = list.map(t => m.get(t.id) ?? t); }
-  const wins = list.filter(t => t.status === "win").length, losses = list.filter(t => t.status === "loss").length;
-  let run = 0, maxRun = 0;
-  for (const t of list) { if (t.status === "loss") { run++; maxRun = Math.max(maxRun, run); } else if (t.status === "win") run = 0; }
-  const frames = [...new Set(list.map(t => t.frame))];
-  return {
-    trades: list.length, wins, losses, ties: list.filter(t => t.status === "tie").length, voids: list.filter(t => t.status === "void").length,
-    open: list.filter(t => t.status === "open").length,
-    winRate: wins + losses ? wins / (wins + losses) : null, maxLossStreak: maxRun, currentLossStreak: run,
-    breakevenWr: BREAKEVEN_WR, payout: PAYOUT,
-    byFrame: frames.map(f => { const x = list.filter(t => t.frame === f); const w = x.filter(t => t.status === "win").length, l = x.filter(t => t.status === "loss").length; return { frame: f, trades: x.length, wins: w, winRate: w + l ? w / (w + l) : null }; }),
-    byStrength: ([["قوي (2–4)", 2, 4], ["ضعيف (1)", 1, 1], ["بلا تلاقي (0)", 0, 0]] as const).map(([label, lo, hi]) => {
-      const x = list.filter(t => { const s = fusionStrength(t); return s !== null && s >= lo && s <= hi; });
-      const w = x.filter(t => t.status === "win").length, l = x.filter(t => t.status === "loss").length;
-      return { label, trades: x.length, wins: w, winRate: w + l ? w / (w + l) : null };
-    }),
-    byModels: (["اتفاق", "خلاف", "نموذج واحد", "لا رد"] as const).map(tag => {
-      const x = list.filter(t => (t.readings.find(r => r.key === "m_agree")?.value ?? "").startsWith(tag));
-      const w = x.filter(t => t.status === "win").length, l = x.filter(t => t.status === "loss").length;
-      return { label: tag === "اتفاق" ? "النموذجان متفقان" : tag === "خلاف" ? "النموذجان مختلفان" : tag === "نموذج واحد" ? "نموذج واحد" : "بلا نماذج", trades: x.length, wins: w, winRate: w + l ? w / (w + l) : null };
-    }),
-    recent: list.slice(-30).reverse(),
-  };
+  const list = await listTrades(userId, since);
+  return { since, trades: list.slice(-80).reverse(), breakevenWr: BREAKEVEN_WR };
 }
 
 // ── SUPER SIGNALS ─────────────────────────────────────────────────────────────
@@ -689,18 +748,41 @@ export interface SuperSignal {
   tradeId: number; pair: string; label: string; direction: "HIGHER" | "LOWER";
   frames: { frame: string; score: number }[]; agree: number; total: number;
   entryFrame: string; strongest: number; entry: number; at: number; expiryAt: number; decimals: number;
+  confNet: number; confluence: string;
 }
+
+// Telegram push: the Telegram bot registers a sink at startup; each new SUPER signal is sent to it.
+export type SuperSink = (msg: { signal: SuperSignal; text: string }) => void;
+let superSink: SuperSink | null = null;
+export function setSuperSink(fn: SuperSink | null): void { superSink = fn; }
+function superTelegramText(s: SuperSignal): string {
+  const dir = s.direction === "HIGHER" ? "🟢 صاعد (HIGHER)" : "🔴 هابط (LOWER)";
+  const frames = s.frames.map(f => `${FRAME_LABEL_AR[f.frame] ?? f.frame} ${f.score > 0 ? "+" : ""}${f.score}`).join(" · ");
+  const t = new Date(s.at).toLocaleTimeString("en-GB", { timeZone: "UTC", hour12: false });
+  return [
+    `🚀 <b>SUPER SIGNAL</b>`,
+    `<b>${s.label}</b> — ${dir}`,
+    `فريم الدخول: <b>${FRAME_LABEL_AR[s.entryFrame] ?? s.entryFrame}</b> · ادخل الآن · مدة شمعة واحدة`,
+    `توافق: <b>${s.agree}/${s.total}</b> فريمات · اندماج أساسي <b>${s.strongest}/4</b> · تأكيد ${s.confNet > 0 ? "+" : ""}${s.confNet}/4`,
+    s.confluence ? `تأكيد إضافي: ${s.confluence}` : "",
+    `السعر: <code>${s.entry.toFixed(s.decimals)}</code> · ${t} UTC`,
+    `الفريمات: ${frames}`,
+  ].filter(Boolean).join("\n");
+}
+const FRAME_LABEL_AR: Record<string, string> = { "5s": "5ث", "10s": "10ث", "15s": "15ث", "30s": "30ث", "1m": "1د", "2m": "2د", "3m": "3د", "5m": "5د", "15m": "15د" };
 const superRecent: SuperSignal[] = [];
 const superCooldown = new Map<string, number>();
 const superState = { lastRun: 0, running: false, viewersAt: 0, scannedPairs: 0, lastError: "" };
 
 async function superScanPair(pair: string): Promise<SuperSignal | null> {
   const votes: { frame: string; score: number; sec: number }[] = [];
+  const barsByFrame = new Map<string, Bar[]>();
   for (const frame of Object.keys(BOT_FRAMES) as BotFrame[]) {
     try {
       const bars = await frameBars(pair, frame);
       if (bars.length < 60) continue;
-      votes.push({ frame, score: fusionEngines(bars).score, sec: BOT_FRAMES[frame] });
+      barsByFrame.set(frame, bars);
+      votes.push({ frame, score: fusionEngines(bars, BOT_FRAMES[frame]).score, sec: BOT_FRAMES[frame] });
     } catch { /* frame unavailable now */ }
   }
   const up = votes.filter(v => v.score > 0), down = votes.filter(v => v.score < 0);
@@ -715,24 +797,30 @@ async function superScanPair(pair: string): Promise<SuperSignal | null> {
   const ef = strong[0];
   const entryAt = Date.now(), durationSec = ef.sec;
   const strongest = Math.max(...side.map(v => Math.abs(v.score)));
+  // confluence confirmation on the entry frame
+  const efBars = barsByFrame.get(ef.frame) ?? [];
+  const cf = efBars.length ? confluenceEngines(efBars, ef.sec) : { signals: [], net: 0 };
+  const confHits = cf.signals.filter(s => s.vote !== 0 && (s.vote > 0) === (direction === "HIGHER")).map(s => s.label);
+  const confluence = confHits.join("، ");
   const R: BotReading[] = [
     { key: "s_frames", label: "توافق الفريمات", value: `${side.length}/${votes.length}: ${side.map(v => `${v.frame}(${v.score > 0 ? "+" : ""}${v.score})`).join(" ")}`, lean: direction === "HIGHER" ? 1 : -1 },
-    { key: "f_score", label: "قوة الاندماج", value: `${direction === "HIGHER" ? "+" : "-"}${Math.abs(ef.score)} من 4 — فريم الدخول ${ef.frame}`, lean: direction === "HIGHER" ? 1 : -1 },
+    { key: "f_score", label: "قوة الاندماج الأساسي", value: `${direction === "HIGHER" ? "+" : "-"}${Math.abs(ef.score)} من 4 — فريم الدخول ${ef.frame}`, lean: direction === "HIGHER" ? 1 : -1 },
+    { key: "c_score", label: "تأكيد الاستراتيجيات", value: `${cf.net > 0 ? "+" : ""}${cf.net} من 4${confluence ? " — " + confluence : ""}`, lean: (Math.sign(cf.net) as -1 | 0 | 1) },
   ];
   const base: Omit<BotTrade, "id"> = {
-    pair, frame: ef.frame, frameSec: ef.sec, durationSec, direction, confidence: Math.round(50 + side.length * 3 + strongest * 2),
+    pair, frame: ef.frame, frameSec: ef.sec, durationSec, direction, confidence: Math.round(Math.min(85, 50 + side.length * 3 + strongest * 2)),
     entry: tick.price, entryAt, expiryAt: entryAt + durationSec * 1000, exitPrice: null, status: "open", approx: false,
-    source: tick.source, provider: "super", reason: `SUPER: ${side.length} من ${votes.length} فريمات ${direction === "HIGHER" ? "صاعدة" : "هابطة"} + ${Math.abs(ef.score)}/4 اندماج على ${ef.frame}`,
+    source: tick.source, provider: "super", reason: `SUPER: ${side.length} من ${votes.length} فريمات ${direction === "HIGHER" ? "صاعدة" : "هابطة"} + ${Math.abs(ef.score)}/4 اندماج على ${ef.frame}${confluence ? " + تأكيد: " + confluence : ""}`,
     readings: R, durationBy: "frame",
   };
   const id = await insertTrade(SUPER_OWNER, base);
-  const trade: BotTrade = { ...base, id };
-  setTimeout(() => { void settle(trade).catch(() => {}); }, durationSec * 1000 + 800);
-  return {
+  const sig: SuperSignal = {
     tradeId: id, pair, label: symbol, direction, frames: votes.map(v => ({ frame: v.frame, score: v.score })),
     agree: side.length, total: votes.length, entryFrame: ef.frame, strongest, entry: tick.price, at: entryAt,
-    expiryAt: trade.expiryAt, decimals: decimalsOf(pair),
+    expiryAt: entryAt + durationSec * 1000, decimals: decimalsOf(pair), confNet: cf.net, confluence,
   };
+  if (superSink) { try { superSink({ signal: sig, text: superTelegramText(sig) }); } catch (e: any) { console.warn("[SUPER] telegram push:", e?.message); } }
+  return sig;
 }
 
 async function superScanOnce(): Promise<void> {
@@ -760,14 +848,12 @@ async function superScanOnce(): Promise<void> {
 // Runs while someone has the SUPER tab open (or opened it in the last 10 minutes) — every 20 s.
 setInterval(() => { if (Date.now() - superState.viewersAt < 10 * 60_000) void superScanOnce(); }, 20_000).unref?.();
 
-/** SUPER tab payload: live/recent super signals (settled lazily) + their own journal stats. */
-export async function superSignals(): Promise<{ signals: (SuperSignal & { status: BotTrade["status"]; exitPrice: number | null })[]; stats: BotStats; state: typeof superState; rule: string }> {
+/** SUPER tab payload: live/recent super signals (no win/loss — the owner enters at their own time). */
+export async function superSignals(): Promise<{ signals: (SuperSignal & { expired: boolean })[]; telegram: boolean; state: typeof superState; rule: string }> {
   const first = superState.viewersAt === 0 || Date.now() - superState.viewersAt > 10 * 60_000;
   superState.viewersAt = Date.now();
   if (first) void superScanOnce();
-  const signals = await Promise.all(superRecent.slice(0, 25).map(async s => {
-    const t = await getSignalTrade(SUPER_OWNER, s.tradeId).catch(() => null);
-    return { ...s, status: t?.status ?? "open", exitPrice: t?.exitPrice ?? null };
-  }));
-  return { signals, stats: await signalStats(SUPER_OWNER, "all"), state: { ...superState }, rule: `${SUPER_MIN_FRAMES}+ فريمات متفقة + ${SUPER_MIN_FUSION}/4 اندماج` };
+  const now = Date.now();
+  const signals = superRecent.slice(0, 25).map(s => ({ ...s, expired: now >= s.expiryAt }));
+  return { signals, telegram: !!superSink, state: { ...superState }, rule: `${SUPER_MIN_FRAMES}+ فريمات متفقة + ${SUPER_MIN_FUSION}/4 اندماج أساسي${superSink ? " → تلغرام" : ""}` };
 }
