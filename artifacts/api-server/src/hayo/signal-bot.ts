@@ -393,6 +393,8 @@ export interface BotAnalysis {
   trade: BotTrade; pairLabel: string; frameLabel: string; decimals: number; price: number;
   levels: { price: number; side: "support" | "resistance"; tf: string; tier: string }[];
   spark: number[]; breakevenWr: number; aiUsed: boolean; fusionScore: number; confluenceNet: number;
+  signal: "HIGHER" | "LOWER" | "NEUTRAL"; neutral: boolean;
+  consensus: { agree: number; oppose: number; frameDir: -1 | 0 | 1; lowerFrame: string | null; higherFrame: string | null; lowerDir: -1 | 0 | 1 | null; higherDir: -1 | 0 | 1 | null };
 }
 
 export async function analyzeSignal(userId: number, pair: string, frame: BotFrame, durationBy: "frame" | "ai"): Promise<BotAnalysis> {
@@ -504,32 +506,28 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
     R.push({ key: "rsi", label: `RSI ${r.toFixed(0)}`, value: hot.length ? `قيم متطرفة: ${hot.slice(0, 3).join("، ")}` : r > 70 ? "تشبع شرائي" : r < 30 ? "تشبع بيعي" : "محايد", lean: r < 30 ? 1 : r > 70 ? -1 : 0 });
   }
 
-  // deterministic fallback score (also shown to the AI)
+  // Context score — kept ONLY to inform the AI. The DECISION uses NO weights (owner's rule): every
+  // directional voter must agree (unanimous), and the adjacent frames must agree too — see below.
   const W: Record<string, number> = { trend: 1, level: 1, move: 0.5, momentum: 1, session: 0, ema: 1, atLevel: 1.5, rsi: 1 };
   const score = R.reduce((a, x) => a + W[x.key] * x.lean, 0);
-  // Measured fusion (core 4) decides first; the confluence layer confirms/filters; context breaks ties.
   const tier = frameTier(frameSec);
   const fusion = fusionEngines(bars, frameSec);
   const conf = confluenceEngines(bars, frameSec);
   const reg = volRegime(bars);
   const strength = Math.abs(fusion.score);
-  const fusionDir = fusion.score > 0 ? "HIGHER" : fusion.score < 0 ? "LOWER" : null;
-  const cDir = conf.net > 0 ? "HIGHER" : conf.net < 0 ? "LOWER" : null;
-  const lastBar = bars[bars.length - 1];
-  let direction: "HIGHER" | "LOWER" = fusionDir ?? cDir ?? (score > 0 ? "HIGHER" : score < 0 ? "LOWER" : (lastBar.c >= lastBar.o ? "LOWER" : "HIGHER"));
-  const agreeWith = (d: "HIGHER" | "LOWER", net: number) => (d === "HIGHER" ? Math.max(0, net) : Math.max(0, -net));
-  const cAgree = agreeWith(direction, conf.net), cConflict = agreeWith(direction === "HIGHER" ? "LOWER" : "HIGHER", conf.net);
-  const measuredTxt = strength >= 2 ? "تلاقي قوي — مقاس ≈51–53%" : strength === 1 ? "تلاقي ضعيف — مقاس ≈51%" : "لا تلاقي أساسي — ≈50%";
+  const measuredTxt = strength >= 2 ? "تلاقٍ قوي" : strength === 1 ? "تلاقٍ ضعيف" : "لا تلاقي";
   const tierTxt = tier === "micro" ? "فريم ثوانٍ — حساسية عالية (قيم أقصر، عتبات أضيق)" : tier === "small" ? "فريم صغير 1–2د — حساسية مرفوعة" : "فريم عادي — قيم قياسية";
-  let candles = 1, aiUsed = false, provider = "technical";
-  let confidence = Math.max(50, Math.round(Math.min(78, 50 + strength * 3 + cAgree * 2 - cConflict * 2 - (reg.flat ? 6 : 0))));
-  let reason = `قرار فني: الاندماج الأساسي ${fusion.score > 0 ? "+" : ""}${fusion.score}/4${cDir ? ` + تأكيد ${conf.net > 0 ? "+" : ""}${conf.net}/4 (${cDir === direction ? "موافق" : "معاكس"})` : ""}${reg.flat ? " — سوق هادئ" : ""} (بلا رد ذكاء اصطناعي)`;
+  // filled by the unanimous consensus after the AI vote:
+  let direction: "HIGHER" | "LOWER" = "HIGHER", confidence = 50, provider = "consensus", reason = "";
+  const candles = 1;
   for (const v of fusion.votes) R.push({ key: v.key, label: v.label, value: v.detail, lean: v.vote });
   R.push({ key: "f_score", label: "قوة الاندماج الأساسي", value: `${fusion.score > 0 ? "+" : ""}${fusion.score} من 4 — ${measuredTxt}`, lean: (Math.sign(fusion.score) as -1 | 0 | 1) });
   for (const s of conf.signals) R.push({ key: s.key, label: s.label, value: s.detail, lean: s.vote });
-  R.push({ key: "c_score", label: "تأكيد الاستراتيجيات", value: `${conf.net > 0 ? "+" : ""}${conf.net} من 4 — ${cDir ? (cDir === direction ? "يؤكد الاتجاه" : "يعاكس الاتجاه، حذر") : "محايد"}`, lean: (Math.sign(conf.net) as -1 | 0 | 1) });
+  R.push({ key: "c_score", label: "تأكيد الاستراتيجيات", value: `${conf.net > 0 ? "+" : ""}${conf.net} من 4`, lean: (Math.sign(conf.net) as -1 | 0 | 1) });
   R.push({ key: "regime", label: "حالة التقلّب", value: reg.detail, lean: 0 });
   R.push({ key: "tier", label: "حساسية الفريم", value: tierTxt, lean: 0 });
+  type Vote = { model: "claude" | "gemini"; label: string; dir: "HIGHER" | "LOWER"; candles: number | null; conf: number | null; reason: string };
+  let cv: Vote | null = null, gv: Vote | null = null;
 
   // Claude + Gemini decide in parallel (always a direction); the measured fusion breaks a disagreement
   {
@@ -561,7 +559,6 @@ Levels:
 ${lv}
 Last 20 closed ${frame} candles (O H L C, oldest first):
 ${lastBars}`;
-    type Vote = { model: "claude" | "gemini"; label: string; dir: "HIGHER" | "LOWER"; candles: number | null; conf: number | null; reason: string };
     const ask = async (slot: AIProvider, model: Vote["model"], label: string): Promise<Vote | null> => {
       try {
         const res = await Promise.race([
@@ -597,46 +594,62 @@ ${lastBars}`;
     // retries -> "AI timeout") and exhausted the free-tier quota (429) within minutes.
     const gSlot: AIProvider = "gemini";
     const geminiReady = hasNativeKey(gSlot);
-    const [cv, gv] = await Promise.all([
+    [cv, gv] = await Promise.all([
       ask("claude", "claude", hasNativeKey("claude") ? "Claude" : "Claude (نموذج بديل)"),
       geminiReady ? ask(gSlot, "gemini", gSlot === "gemini" ? "Gemini Flash" : "Gemini Pro") : Promise.resolve(null),
     ]);
     const word = (d: "HIGHER" | "LOWER") => (d === "HIGHER" ? "صاعد" : "هابط");
     const vReading = (key: string, label: string, v: Vote | null, missing: string): BotReading =>
-      v ? { key, label: v.label, value: `${word(v.dir)}${v.conf ? ` · ثقة ${v.conf}%` : ""}${v.candles && durationBy === "ai" ? ` · ${v.candles} شمعة` : ""}`, lean: v.dir === "HIGHER" ? 1 : -1 }
+      v ? { key, label: v.label, value: `${word(v.dir)}${v.conf ? ` · ثقة ${v.conf}%` : ""}`, lean: v.dir === "HIGHER" ? 1 : -1 }
         : { key, label, value: missing, lean: 0 };
     R.push(vReading("m_claude", "Claude", cv, aiErr.claude ?? "لم يرد"));
     R.push(vReading("m_gemini", "Gemini", gv, geminiReady ? (aiErr.gemini ?? "لم يرد") : "غير مفعّل — أضف GEMINI_API_KEY في Railway"));
-    let agreeTxt = "لا رد من النماذج — قرار فني";
-    if (cv && gv) {
-      aiUsed = true; provider = "claude+gemini";
-      if (cv.dir === gv.dir) {
-        direction = cv.dir; agreeTxt = `اتفاق: ${word(cv.dir)}`;
-        const cs = [cv.conf, gv.conf].filter((x): x is number => x !== null);
-        if (cs.length) confidence = Math.round(cs.reduce((a, x) => a + x, 0) / cs.length);
-        const ks = [cv.candles, gv.candles].filter((x): x is number => x !== null);
-        if (durationBy === "ai" && ks.length) candles = Math.round(ks.reduce((a, x) => a + x, 0) / ks.length);
-        reason = `✅ اتفق النموذجان. Claude: ${cv.reason} | Gemini: ${gv.reason}`;
-      } else {
-        // disagreement: the measured fusion decides; with no fusion vote, Claude keeps the call
-        direction = fusionDir ?? cv.dir;
-        const chosen = direction === cv.dir ? cv : gv;
-        agreeTxt = `خلاف — حسمه ${fusionDir ? "محرك الاندماج" : "Claude"} لصالح ${chosen.label}`;
-        confidence = Math.min(chosen.conf ?? 55, 55);
-        if (durationBy === "ai" && chosen.candles) candles = chosen.candles;
-        reason = `⚖️ اختلف النموذجان، ${fusionDir ? "وحسم محرك الاندماج" : "ولا تلاقي، فأُخذ رأي Claude"}. Claude: ${cv.reason} | Gemini: ${gv.reason}`;
-      }
-    } else if (cv || gv) {
-      const v = (cv ?? gv)!;
-      aiUsed = true; provider = v.model; direction = v.dir; agreeTxt = `نموذج واحد فقط (${v.label})`;
-      if (v.conf) confidence = v.conf;
-      if (durationBy === "ai" && v.candles) candles = v.candles;
-      if (v.reason) reason = `${v.label}: ${v.reason}`;
-    }
-    R.push({ key: "m_agree", label: "توافق النماذج", value: agreeTxt, lean: 0 });
+    // AI is just two more voters in the unanimous consensus below (no weighting, no tie-breaking).
+    const agreeTxt = cv && gv ? (cv.dir === gv.dir ? `النموذجان متفقان: ${word(cv.dir)}` : "النموذجان مختلفان")
+      : cv || gv ? `نموذج واحد (${(cv ?? gv)!.label}): ${word((cv ?? gv)!.dir)}`
+        : (geminiReady ? "لا رد من النماذج" : "النماذج غير مفعّلة");
+    R.push({ key: "m_agree", label: "رأي الذكاء الاصطناعي", value: agreeTxt, lean: 0 });
   }
-  // measured: the strong fusion held slightly better over 3 candles than over 1
-  if (durationBy === "ai" && !aiUsed) candles = strength >= 2 ? 3 : 1;
+
+  // ===== Unanimous consensus (owner's rule — NO weights) + multi-timeframe agreement =====
+  // Every directional voter (the 4 core engines + 4 strategies + any AI that answered) must point the
+  // SAME way with ZERO opposition, AND the lower + higher adjacent frames must agree — else محايد.
+  const stratVotes = [...fusion.votes.map(v => v.vote), ...conf.signals.map(s => s.vote)];
+  const aiVotes = [cv, gv].filter((v): v is Vote => !!v).map(v => (v.dir === "HIGHER" ? 1 : -1));
+  const voters = [...stratVotes, ...aiVotes];
+  const pos = voters.filter(v => v > 0).length, neg = voters.filter(v => v < 0).length;
+  const frameDir: -1 | 0 | 1 = pos > 0 && neg === 0 ? 1 : neg > 0 && pos === 0 ? -1 : 0;
+  const ladder = Object.keys(BOT_FRAMES);
+  const li = ladder.indexOf(frame);
+  const lowerF = li > 0 ? ladder[li - 1] : null, higherF = li >= 0 && li < ladder.length - 1 ? ladder[li + 1] : null;
+  const neighborDir = async (nf: string | null): Promise<-1 | 0 | 1 | null> => {
+    if (!nf) return null;
+    try {
+      const nb = await frameBars(pair, nf as BotFrame);
+      if (nb.length < 60) return null;                                 // no data yet -> does not block
+      const nsec = BOT_FRAMES[nf];
+      const vs = [...fusionEngines(nb, nsec).votes.map(v => v.vote), ...confluenceEngines(nb, nsec).signals.map(s => s.vote)];
+      const p = vs.filter(v => v > 0).length, n = vs.filter(v => v < 0).length;
+      return p > 0 && n === 0 ? 1 : n > 0 && p === 0 ? -1 : 0;
+    } catch { return null; }
+  };
+  const [lowerDir, higherDir] = await Promise.all([neighborDir(lowerF), neighborDir(higherF)]);
+  const lowerOK = lowerF === null || lowerDir === null || lowerDir === frameDir;    // missing/no-data does not block
+  const higherOK = higherF === null || higherDir === null || higherDir === frameDir;
+  const neutral = frameDir === 0 || !lowerOK || !higherOK;
+  const signalDir: "HIGHER" | "LOWER" | "NEUTRAL" = neutral ? "NEUTRAL" : frameDir > 0 ? "HIGHER" : "LOWER";
+  direction = frameDir > 0 ? "HIGHER" : frameDir < 0 ? "LOWER" : (pos >= neg ? "HIGHER" : "LOWER");
+  const agreeCount = Math.max(pos, neg);
+  const agreeing = frameDir > 0 ? pos : frameDir < 0 ? neg : Math.max(pos, neg);   // votes with the signal
+  const opposing = frameDir > 0 ? neg : frameDir < 0 ? pos : Math.min(pos, neg);   // votes against (0 when unanimous)
+  confidence = neutral ? 50 : Math.min(92, 55 + agreeCount * 3);
+  const dirWord = (d: -1 | 0 | 1 | null) => (d === 1 ? "صاعد" : d === -1 ? "هابط" : d === null ? "—" : "محايد");
+  const arLabel = (f: string | null) => (f ? (FRAME_LABEL_AR[f] ?? f) : "لا يوجد");
+  R.push({ key: "consensus", label: "إجماع المؤشرات", value: neutral ? `لا إجماع — ${pos} شراء / ${neg} بيع` : `إجماع تام: ${agreeCount} متفق · 0 معارض`, lean: neutral ? 0 : frameDir });
+  R.push({ key: "mtf", label: "توافق الفريمات", value: `${arLabel(lowerF)}: ${dirWord(lowerDir)} · ${arLabel(frame)}: ${dirWord(frameDir)} · ${arLabel(higherF)}: ${dirWord(higherDir)}`, lean: neutral ? 0 : frameDir });
+  reason = neutral
+    ? `محايد — لم تتفق كل المؤشرات والاستراتيجيات${!lowerOK || !higherOK ? " أو اختلفت الفريمات المجاورة" : ""} (${pos} شراء / ${neg} بيع).`
+    : `✅ إجماع تام: ${agreeCount} مؤشراً/استراتيجية بلا معارض، والفريمان المجاوران (${arLabel(lowerF)}، ${arLabel(higherF)}) ${signalDir === "HIGHER" ? "صاعدان" : "هابطان"}.`;
 
   // entry = the live tick NOW (after the analysis), expiry = entry + N candles of the frame
   const entryTick = liveTick(symbol, 5_000);
@@ -653,15 +666,16 @@ ${lastBars}`;
     pair, frame, frameSec, durationSec, direction, confidence, entry, entryAt, expiryAt: entryAt + durationSec * 1000,
     exitPrice: null, status: "open", approx: false, source, provider, reason, readings: R, durationBy,
   };
-  const id = await insertTrade(userId, base);
+  // A neutral result is NOT a signal, so it is not journaled; only an actual BUY/SELL enters the log.
+  const id = neutral ? 0 : await insertTrade(userId, base);
   const trade: BotTrade = { ...base, id };
-  // No win/loss settlement: the user enters at a time of their own choosing, so a fixed-expiry
-  // verdict is misleading. The signal is journaled for the log only.
 
   return {
     trade, pairLabel: symbol, frameLabel: frame, decimals: dec, price: entry,
     levels: (mr?.levels ?? []).map(l => ({ price: l.price, side: l.side, tf: l.tf, tier: l.tier })),
-    spark: closes.slice(-40), breakevenWr: BREAKEVEN_WR, aiUsed, fusionScore: fusion.score, confluenceNet: conf.net,
+    spark: closes.slice(-40), breakevenWr: BREAKEVEN_WR, aiUsed: !!(cv || gv), fusionScore: fusion.score, confluenceNet: conf.net,
+    signal: signalDir, neutral,
+    consensus: { agree: agreeing, oppose: opposing, frameDir, lowerFrame: lowerF, higherFrame: higherF, lowerDir, higherDir },
   };
 }
 

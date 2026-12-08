@@ -11,7 +11,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { trpc } from "@/lib/trpc";
 import {
   ArrowRight, TrendingUp, TrendingDown, Loader2, Activity, Layers, MoveVertical, Zap, Globe2,
-  LineChart, Crosshair, Gauge, RefreshCw, Sparkles, CalendarDays, Radio,
+  LineChart, Crosshair, Gauge, RefreshCw, Sparkles, CalendarDays, Radio, MinusCircle,
 } from "lucide-react";
 
 type Reading = { key: string; label: string; value: string; lean: -1 | 0 | 1 };
@@ -125,9 +125,12 @@ function SignalTab({ preset }: { preset: Preset }) {
   const closed = (fxClosed && !crypto.includes(pair) && !isOtcPair) || (isOtcPair && !otcLive);
   // weekend: start on a crypto pair so the bot can be used right away
   useEffect(() => { if (fxClosed && !crypto.includes(pair)) setPair("BTCUSD"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [fxClosed]);
-  const up = trade?.direction === "HIGHER";
+  const neutral = !!res?.neutral;
+  const up = res?.signal === "HIGHER";
   const dec = res?.decimals ?? 5;
   const showResult = !!trade && revealed >= 8;
+  const cons = res?.consensus as { agree: number; oppose: number; lowerFrame: string | null; higherFrame: string | null; lowerDir: number | null; higherDir: number | null } | undefined;
+  const dirWord = (d: number | null | undefined) => (d === 1 ? "صاعد" : d === -1 ? "هابط" : d == null ? "—" : "محايد");
 
   return (
     <div className="space-y-3">
@@ -248,21 +251,30 @@ function SignalTab({ preset }: { preset: Preset }) {
           </motion.div>
         ) : trade ? (
           <motion.div key={`r${trade.id}`} initial={{ opacity: 0, scale: 0.96 }} animate={{ opacity: 1, scale: 1 }}
-            className={`relative overflow-hidden rounded-3xl border p-5 ${up ? "border-emerald-400/40 bg-gradient-to-br from-emerald-500/25 to-transparent" : "border-red-400/40 bg-gradient-to-br from-red-500/25 to-transparent"}`}>
-            <Spark data={res?.spark ?? []} up={up} />
+            className={`relative overflow-hidden rounded-3xl border p-5 ${neutral ? "border-white/15 bg-gradient-to-br from-white/[0.06] to-transparent" : up ? "border-emerald-400/40 bg-gradient-to-br from-emerald-500/25 to-transparent" : "border-red-400/40 bg-gradient-to-br from-red-500/25 to-transparent"}`}>
+            {!neutral && <Spark data={res?.spark ?? []} up={up} />}
             <div className="relative flex items-center gap-4">
-              <div className={`w-16 h-16 rounded-full flex items-center justify-center ${up ? "bg-emerald-500" : "bg-red-500"}`}>
-                {up ? <TrendingUp className="w-8 h-8 text-black" /> : <TrendingDown className="w-8 h-8 text-black" />}
+              <div className={`w-16 h-16 rounded-full flex items-center justify-center ${neutral ? "bg-white/15" : up ? "bg-emerald-500" : "bg-red-500"}`}>
+                {neutral ? <MinusCircle className="w-8 h-8 text-white/70" /> : up ? <TrendingUp className="w-8 h-8 text-black" /> : <TrendingDown className="w-8 h-8 text-black" />}
               </div>
               <div className="flex-1">
-                <div className={`text-3xl font-black ${up ? "text-emerald-300" : "text-red-300"}`}>{up ? "صاعد" : "هابط"} <span className="text-lg opacity-70">{up ? "HIGHER" : "LOWER"}</span></div>
-                <div className="text-[12px] text-white/70">ادخل فوراً · مدة {fmtDur(trade.durationSec)}{trade.durationBy === "ai" ? " (حددها AI)" : ""}</div>
+                {neutral
+                  ? <><div className="text-3xl font-black text-white/80">محايد</div><div className="text-[12px] text-white/60">لم تتفق كل المؤشرات — لا تدخل</div></>
+                  : <><div className={`text-3xl font-black ${up ? "text-emerald-300" : "text-red-300"}`}>{up ? "صاعد" : "هابط"} <span className="text-lg opacity-70">{up ? "HIGHER" : "LOWER"}</span></div>
+                    <div className="text-[12px] text-white/70">ادخل فوراً · مدة {fmtDur(trade.durationSec)}</div></>}
               </div>
             </div>
-            <div className="relative mt-4 grid grid-cols-3 gap-2 text-center">
-              <div className="rounded-xl bg-black/25 p-2"><div className="text-[10px] text-white/50">الدخول</div><div className="font-mono text-sm">{trade.entry.toFixed(dec)}</div></div>
-              <div className="rounded-xl bg-black/25 p-2"><div className="text-[10px] text-white/50">{expired ? "انتهت" : "المتبقي"}</div><div className="font-mono text-sm">{mmss(trade.expiryAt - now)}</div></div>
-              <div className="rounded-xl bg-black/25 p-2"><div className="text-[10px] text-white/50">ثقة النموذج</div><div className="font-mono text-sm">{trade.confidence}%</div></div>
+            {cons && (
+              <div className={`relative mt-3 rounded-xl p-2 text-center text-[12px] ${neutral ? "bg-white/5 text-white/70" : "bg-black/25"}`}>
+                <span className="font-bold">الإجماع:</span> {cons.agree} متفق · {cons.oppose} معارض
+                <span className="mx-1 text-white/30">|</span>
+                الفريمات: {cons.lowerFrame ? `${FRAME_LABEL[cons.lowerFrame] ?? cons.lowerFrame} ${dirWord(cons.lowerDir)} · ` : ""}{FRAME_LABEL[trade.frame] ?? trade.frame} {dirWord(res?.signal === "HIGHER" ? 1 : res?.signal === "LOWER" ? -1 : 0)}{cons.higherFrame ? ` · ${FRAME_LABEL[cons.higherFrame] ?? cons.higherFrame} ${dirWord(cons.higherDir)}` : ""}
+              </div>
+            )}
+            <div className="relative mt-3 grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-xl bg-black/25 p-2"><div className="text-[10px] text-white/50">السعر</div><div className="font-mono text-sm">{trade.entry.toFixed(dec)}</div></div>
+              <div className="rounded-xl bg-black/25 p-2"><div className="text-[10px] text-white/50">{neutral ? "المدة المقترحة" : expired ? "انتهت" : "المتبقي"}</div><div className="font-mono text-sm">{neutral ? fmtDur(trade.frameSec) : mmss(trade.expiryAt - now)}</div></div>
+              <div className="rounded-xl bg-black/25 p-2"><div className="text-[10px] text-white/50">قوة الإجماع</div><div className="font-mono text-sm">{neutral ? "—" : `${trade.confidence}%`}</div></div>
             </div>
             {trade.readings.some(x => x.key.startsWith("m_")) && (
               <div className="relative mt-3 space-y-1.5">
@@ -283,7 +295,7 @@ function SignalTab({ preset }: { preset: Preset }) {
                 ) : null; })()}
               </div>
             )}
-            {expired && (
+            {!neutral && expired && (
               <div className="relative mt-3 rounded-xl bg-black/30 p-2.5 text-center text-[13px] text-white/70">
                 انتهى الوقت المقترح — ادخل بحسب توقيتك (البوت لا يحسب ربح/خسارة لأنك تدخل بوقت مختلف).
               </div>
@@ -371,8 +383,8 @@ function SignalTab({ preset }: { preset: Preset }) {
         {busy ? <><Loader2 className="w-5 h-5 animate-spin" />Claude يحلل…</> : trade ? <><RefreshCw className="w-5 h-5" />إشارة جديدة</> : <><Sparkles className="w-5 h-5" />حلّل الآن</>}
       </button>
       <p className="text-[11px] text-white/40 text-center leading-relaxed">
-        القرار = الاندماج الأساسي المقاس (4 محركات) + تأكيد 4 استراتيجيات + حساسية مخصّصة لفريمك.
-        الفريمات الصغيرة (ثوانٍ و1–2د) تُعامَل بقيم أقصر وحساسية أعلى. لا توجد نسب ربح/خسارة — الإشارة دليل، لا ضمان. لا تضاعف.
+        الإشارة بالإجماع فقط (بلا أوزان): يجب أن تتفق كل المؤشرات والاستراتيجيات معاً، وأن يتفق الفريمان المجاوران (الأدنى والأعلى) — وإلا تظهر <b>محايد</b>.
+        الفريمات الصغيرة بحساسية أعلى. الإشارة دليل لا ضمان، ولا تضاعف.
       </p>
     </div>
   );
