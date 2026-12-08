@@ -423,7 +423,9 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   // frame bars + context bars (levels / EMA200) + higher-timeframe trend
   const ctxInterval = frameSec <= 180 ? "1min" : frameSec === 300 ? "5min" : "15min";
   const ctxBase = frameSec <= 180 ? 60 : frameSec;
-  const trendInterval = frameSec >= 900 ? "4h" : "1h";
+  // higher-TF trend, PROPORTIONAL to the trading frame (not a fixed 1h): a 5s trade reads a 5-min trend,
+  // a 1-2m trade a 15-min trend, etc. — so "the trend" means something at the scale you actually trade.
+  const trendInterval = frameSec < 60 ? "5min" : frameSec <= 120 ? "15min" : frameSec >= 900 ? "4h" : "1h";
   const [ctx, htf] = await Promise.all([
     closedBars(symbol, ctxInterval, ctxInterval === "1min" ? 600 : 300),
     closedBars(symbol, trendInterval, 120),
@@ -435,12 +437,18 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   if (bars.length < 20) throw new Error(isSec ? "البث الحي بدأ للتو — انتظر دقيقة حتى تتكوّن شموع الثواني" : "بيانات غير كافية");
   const closes = bars.map(b => b.c), ctxCloses = ctx.map(b => b.c);
   const pip = pipOf(pair), dec = decimalsOf(pair);
+  const tier = frameTier(frameSec);
   const live = liveTick(symbol);
   const px = live?.price ?? closes[closes.length - 1];
   const pipsTxt = (x: number) => `${(x / pip).toFixed(1)} نقطة`;
 
+  // Reversal / S-R lines adapted to the TRADING frame: on seconds frames the 1-min pivots are far too
+  // coarse, so the levels come from the frame's own candles (recent swing structure) instead of 1-min.
+  const lvlBars = isSec && bars.length >= 80 ? bars : ctx;
+  const lvlBase = isSec && bars.length >= 80 ? frameSec : ctxBase;
+  const lvlAtr = atr(lvlBars);
   let mr: MarketReading | null = null;
-  try { mr = computeMarketReading(ctx.map(b => ({ time: b.t, open: b.o, high: b.h, low: b.l, close: b.c })), ctxBase, dec); } catch { mr = null; }
+  try { mr = computeMarketReading(lvlBars.map(b => ({ time: b.t, open: b.o, high: b.h, low: b.l, close: b.c })), lvlBase, dec); } catch { mr = null; }
 
   const R: BotReading[] = [];
   // 1) higher-timeframe trend
@@ -479,18 +487,21 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
     const s = sessionNow();
     R.push({ key: "session", label: "الجلسة", value: s.name, lean: 0 });
   }
-  // 6) EMA 50 / 200 (context bars)
+  // 6) Adaptive EMA trend on the TRADING frame (NOT a fixed 50/200 on 1-min bars, which for a seconds
+  //    trade would be 50-200 minutes). Periods scale with the frame tier for speed on small frames.
   {
+    const ep = tier === "micro" ? { f: 9, s: 30 } : tier === "small" ? { f: 12, s: 40 } : { f: 21, s: 55 };
     let lean: -1 | 0 | 1 = 0, v = "غير كافٍ";
-    if (ctxCloses.length >= 200) {
-      const e50 = emaLast(ctxCloses, 50), e200 = emaLast(ctxCloses, 200);
-      lean = sgn(e50 - e200); v = lean > 0 ? "EMA50 فوق EMA200" : "EMA50 تحت EMA200";
+    if (closes.length >= ep.s) {
+      const ef = emaLast(closes, ep.f), es = emaLast(closes, ep.s), last = closes[closes.length - 1];
+      lean = last > ef && ef > es ? 1 : last < ef && ef < es ? -1 : 0;
+      v = `EMA${ep.f}/${ep.s} (${frame}) — ${lean > 0 ? "صاعد" : lean < 0 ? "هابط" : "عرضي"}`;
     }
-    R.push({ key: "ema", label: "EMA 50/200", value: v, lean });
+    R.push({ key: "ema", label: `EMA ${ep.f}/${ep.s}`, value: v, lean });
   }
   // 7) price at a level
   {
-    const a = mr?.atLevel; const at = atr(ctx);
+    const a = mr?.atLevel; const at = lvlAtr;
     let lean: -1 | 0 | 1 = 0, v = "ليس عند مستوى";
     if (a) { lean = a.side === "support" ? 1 : -1; v = `عند ${a.side === "support" ? "دعم" : "مقاومة"} ${a.tf} درجة ${a.tier}`; }
     else if (mr && at > 0) {
@@ -510,7 +521,6 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   // directional voter must agree (unanimous), and the adjacent frames must agree too — see below.
   const W: Record<string, number> = { trend: 1, level: 1, move: 0.5, momentum: 1, session: 0, ema: 1, atLevel: 1.5, rsi: 1 };
   const score = R.reduce((a, x) => a + W[x.key] * x.lean, 0);
-  const tier = frameTier(frameSec);
   const fusion = fusionEngines(bars, frameSec);
   const conf = confluenceEngines(bars, frameSec);
   const reg = volRegime(bars);

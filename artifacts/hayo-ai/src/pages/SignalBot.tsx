@@ -27,7 +27,7 @@ const ICONS: Record<string, any> = {
 };
 const PLACEHOLDER: { key: string; label: string }[] = [
   { key: "trend", label: "الاتجاه" }, { key: "level", label: "الدعم / المقاومة" }, { key: "move", label: "الحركة" },
-  { key: "momentum", label: "الزخم" }, { key: "session", label: "الجلسة" }, { key: "ema", label: "EMA 50/200" },
+  { key: "momentum", label: "الزخم" }, { key: "session", label: "الجلسة" }, { key: "ema", label: "EMA متكيّف" },
   { key: "atLevel", label: "السعر عند مستوى" }, { key: "rsi", label: "RSI" },
 ];
 const FRAME_LABEL: Record<string, string> = { "5s": "5 ث", "10s": "10 ث", "15s": "15 ث", "30s": "30 ث", "1m": "1 د", "2m": "2 د", "3m": "3 د", "5m": "5 د", "15m": "15 د" };
