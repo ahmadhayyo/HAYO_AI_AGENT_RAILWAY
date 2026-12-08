@@ -438,6 +438,7 @@ function ScanTab({ onPick, market, setMarket }: { onPick: (pair: string, frame: 
                 {CONF_SHORT[v.key] ?? v.key} {v.vote > 0 ? "↑" : "↓"}
               </span>
             ))}
+            {r.consensus && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-100 font-bold">إجماع ✓</span>}
             {r.flat && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200">هادئ</span>}
           </div>
         </div>
@@ -482,7 +483,7 @@ function ScanTab({ onPick, market, setMarket }: { onPick: (pair: string, frame: 
             </details>
           )}
           <p className="text-[11px] text-white/40 leading-relaxed">
-            الترتيب حسب القناعة: الاندماج الأساسي القوي + تأكيد الاستراتيجيات. الفريمات الصغيرة بحساسية أعلى. اضغط زوجاً لتحليله بالذكاء الاصطناعي. «هادئ» = تقلّب منخفض، جودة أقل.
+            الترتيب حسب القناعة، و«<b>إجماع ✓</b>» = اتفقت كل المحركات والاستراتيجيات بلا معارض (الأقوى، في الأعلى). الفريمات الصغيرة بحساسية أعلى. اضغط زوجاً لتحليله بالإجماع الكامل (يضيف EMA والاتجاه والمستويات). «هادئ» = تقلّب منخفض.
           </p>
         </>
       )}
@@ -535,7 +536,7 @@ function SuperTab({ onPick, market, setMarket }: { onPick: (pair: string, frame:
     <div className="space-y-3">
       <MarketToggle value={market} onChange={setMarket} />
       <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-[12px] text-amber-100 leading-relaxed">
-        <b>SUPER SIGNALS</b> — تظهر تلقائياً حين يتفق <b>5 فريمات أو أكثر</b> (من 9) على الاتجاه <b>و</b>يكون على أحدها <b>3 من 4</b> من محركات الاندماج الأساسية، مع عرض تأكيد الاستراتيجيات الأربع. الدخول فوراً، والمدة شمعة واحدة من أقصر فريم قوي.
+        <b>SUPER SIGNALS</b> — تظهر تلقائياً حين يتفق <b>5 فريمات أو أكثر</b> (من 9) على الاتجاه <b>و</b>يكون على أحدها <b>3 من 4</b> من محركات الاندماج الأساسية، <b>وبشرط ألا تعاكس الاستراتيجيات الأربع</b> هذا الاتجاه (وإلا تُلغى). الدخول فوراً، والمدة شمعة واحدة من أقصر فريم قوي.
         <div className="mt-1 flex items-center gap-1 text-amber-200/90">{d?.telegram ? "✈️ المسح مستمر 24/7 والإشارات تصل إلى بوت تلغرام تلقائياً — حتى لو أغلقت هذه الصفحة." : "✈️ ربط تلغرام غير مفعّل (أضف TELEGRAM_BOT_TOKEN) — المسح يعمل فقط أثناء فتح هذا التبويب."}</div>
         <div className="text-amber-200/60 mt-1">يمسح {d?.state?.scannedPairs ?? "…"} زوجاً مفتوحاً كل 20 ثانية{d?.state?.lastRun ? ` · آخر مسح منذ ${Math.max(0, Math.round((now - d.state.lastRun) / 1000))} ث` : " · يبدأ الآن…"} · بلا حساب ربح/خسارة (تدخل بوقتك).</div>
       </div>

@@ -622,11 +622,15 @@ ${lastBars}`;
   }
 
   // ===== Unanimous consensus (owner's rule — NO weights) + multi-timeframe agreement =====
-  // Every directional voter (the 4 core engines + 4 strategies + any AI that answered) must point the
-  // SAME way with ZERO opposition, AND the lower + higher adjacent frames must agree — else محايد.
+  // EVERY directional voter must point the SAME way with ZERO opposition — the 4 core engines + the 4
+  // strategies + EMA + higher trend + the S/R levels + any AI that answered — AND the lower + higher
+  // adjacent frames must agree too; otherwise محايد. (The owner chose to include EMA/trend/levels, so a
+  // signal is now rare and very high-conviction: the fade core AND the trend side must point the same way.)
   const stratVotes = [...fusion.votes.map(v => v.vote), ...conf.signals.map(s => s.vote)];
+  const BASE_VOTER_KEYS = ["trend", "ema", "level", "atLevel"];                     // EMA + trend + S/R levels
+  const baseVotes = R.filter(r => BASE_VOTER_KEYS.includes(r.key)).map(r => r.lean);
   const aiVotes = [cv, gv].filter((v): v is Vote => !!v).map(v => (v.dir === "HIGHER" ? 1 : -1));
-  const voters = [...stratVotes, ...aiVotes];
+  const voters = [...stratVotes, ...baseVotes, ...aiVotes];
   const pos = voters.filter(v => v > 0).length, neg = voters.filter(v => v < 0).length;
   const frameDir: -1 | 0 | 1 = pos > 0 && neg === 0 ? 1 : neg > 0 && pos === 0 ? -1 : 0;
   const ladder = Object.keys(BOT_FRAMES);
@@ -694,6 +698,7 @@ export interface ScanRow {
   pair: string; label: string; score: number; direction: "HIGHER" | "LOWER" | null;
   votes: { key: string; vote: number; detail: string }[]; price: number | null; decimals: number; barTime: number;
   conf: number; conviction: number; confVotes: { key: string; vote: number; detail: string }[]; flat: boolean;
+  consensus: "HIGHER" | "LOWER" | null;
 }
 export interface ScanResult { frame: string; at: number; strongMin: number; rows: ScanRow[]; errors: number; fxClosed: boolean; warmingUp: number; market: MarketFilter }
 export type MarketFilter = "all" | "live" | "otc";
@@ -734,11 +739,15 @@ export async function scanOpportunities(frame: BotFrame, market: MarketFilter = 
       const live = liveTick(BOT_PAIRS[pair]);
       const dir = f.score > 0 ? 1 : f.score < 0 ? -1 : 0;
       const cAgree = dir === 0 ? 0 : Math.sign(cf.net) === dir ? Math.min(Math.abs(cf.net), 2) : 0;
-      const conviction = Math.abs(f.score) + cAgree * 0.5 - (reg.flat ? 0.5 : 0);   // core first, confirmation nudges
+      // "all-agree" idea: unanimous strategy consensus (4 core + 4 confluence, zero opposition) — same as the manual tab's core.
+      const allv = [...f.votes.map(v => v.vote), ...cf.signals.map(s => s.vote)];
+      const vp = allv.filter(v => v > 0).length, vn = allv.filter(v => v < 0).length;
+      const consensus: "HIGHER" | "LOWER" | null = vp > 0 && vn === 0 ? "HIGHER" : vn > 0 && vp === 0 ? "LOWER" : null;
+      const conviction = Math.abs(f.score) + cAgree * 0.5 + (consensus ? 1.5 : 0) - (reg.flat ? 0.5 : 0);   // full consensus ranks first
       return {
         pair, label: BOT_PAIRS[pair], score: f.score, direction: f.score > 0 ? "HIGHER" : f.score < 0 ? "LOWER" : null,
         votes: f.votes.filter(v => v.key !== "f_stoch").map(v => ({ key: v.key, vote: v.vote, detail: v.detail })),
-        confVotes: cf.signals.map(s => ({ key: s.key, vote: s.vote, detail: s.detail })), conf: cf.net, conviction, flat: reg.flat,
+        confVotes: cf.signals.map(s => ({ key: s.key, vote: s.vote, detail: s.detail })), conf: cf.net, conviction, flat: reg.flat, consensus,
         price: live?.price ?? bars[bars.length - 1].c, decimals: decimalsOf(pair), barTime: bars[bars.length - 1].t,
       };
     } catch { errors++; return null; }
@@ -830,9 +839,11 @@ async function superScanPair(pair: string): Promise<SuperSignal | null> {
   const ef = strong[0];
   const entryAt = Date.now(), durationSec = ef.sec;
   const strongest = Math.max(...side.map(v => Math.abs(v.score)));
-  // confluence confirmation on the entry frame
+  // confluence confirmation on the entry frame — now a GATE: the 4 strategies must not CONTRADICT the
+  // fused direction (the "all-agree" idea applied to SUPER). If they oppose, skip this pair entirely.
   const efBars = barsByFrame.get(ef.frame) ?? [];
   const cf = efBars.length ? confluenceEngines(efBars, ef.sec) : { signals: [], net: 0 };
+  if (cf.net !== 0 && (cf.net > 0) !== (direction === "HIGHER")) return null;         // strategies disagree -> no SUPER
   const confHits = cf.signals.filter(s => s.vote !== 0 && (s.vote > 0) === (direction === "HIGHER")).map(s => s.label);
   const confluence = confHits.join("، ");
   const R: BotReading[] = [
