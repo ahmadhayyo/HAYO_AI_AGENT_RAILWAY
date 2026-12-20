@@ -30,6 +30,9 @@ export const BOT_PAIRS: Record<string, string> = {
 onOtcRegistered((pair, symbol) => { BOT_PAIRS[pair] = symbol; });
 export const BOT_FRAMES: Record<string, number> = { "5s": 5, "10s": 10, "15s": 15, "30s": 30, "1m": 60, "2m": 120, "3m": 180, "5m": 300, "15m": 900 };
 export type BotFrame = keyof typeof BOT_FRAMES;
+// Keep the published SUPER rule at 5/8. 10s remains available to manual/scanner
+// users but is excluded from this fixed basket to avoid silently changing its denominator.
+export const SUPER_FRAMES: BotFrame[] = ["5s", "15s", "30s", "1m", "2m", "3m", "5m", "15m"];
 
 const PAYOUT = Number(process.env.HAYO_BOT_PAYOUT ?? 0.85);
 export const BREAKEVEN_WR = 1 / (1 + PAYOUT);
@@ -323,6 +326,11 @@ function sessionNow(d = new Date()): { name: string; liquid: boolean } {
 }
 
 const sgn = (x: number): -1 | 0 | 1 => (x > 0 ? 1 : x < 0 ? -1 : 0);
+/** Strict agreement: every required voter must have a directional vote and all votes must match. */
+function unanimous(votes: number[]): -1 | 0 | 1 {
+  if (!votes.length || votes.some(v => v !== -1 && v !== 1)) return 0;
+  return votes.every(v => v === votes[0]) ? (votes[0] as -1 | 1) : 0;
+}
 
 // ── storage: Postgres when available, memory otherwise ──────────────────────
 let schemaReady = false;
@@ -430,7 +438,9 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
     closedBars(symbol, ctxInterval, ctxInterval === "1min" ? 600 : 300),
     closedBars(symbol, trendInterval, 120),
   ]);
-  if (ctx.length < 60) throw new Error("بيانات الشموع غير كافية الآن — حاول بعد لحظات");
+  // Seconds analyses use their own closed tick/Quotex candles. Requiring 60 one-minute
+  // context bars here accidentally blocked valid seconds data after bridge startup.
+  if (!isSec && ctx.length < 60) throw new Error("بيانات الشموع غير كافية الآن — حاول بعد لحظات");
   // OTC seconds frames: Quotex's own 5s/10s/15s/30s candles (bridged history + live ticks) — no warm-up
   const otcSec = isSec && isOtc(pair) ? await quotexCandles(pair, frameSec, 150) : [];
   const bars = isSec ? (otcSec.length >= 20 ? otcSec : tickBars(symbol, frameSec, 150)) : frameSec === 60 || frameSec === 300 || frameSec === 900 ? ctx : aggregate(ctx, frameSec, nowSec);
@@ -529,7 +539,7 @@ export async function analyzeSignal(userId: number, pair: string, frame: BotFram
   const tierTxt = tier === "micro" ? "فريم ثوانٍ — حساسية عالية (قيم أقصر، عتبات أضيق)" : tier === "small" ? "فريم صغير 1–2د — حساسية مرفوعة" : "فريم عادي — قيم قياسية";
   // filled by the unanimous consensus after the AI vote:
   let direction: "HIGHER" | "LOWER" = "HIGHER", confidence = 50, provider = "consensus", reason = "";
-  const candles = 1;
+  let candles = 1;
   for (const v of fusion.votes) R.push({ key: v.key, label: v.label, value: v.detail, lean: v.vote });
   R.push({ key: "f_score", label: "قوة الاندماج الأساسي", value: `${fusion.score > 0 ? "+" : ""}${fusion.score} من 4 — ${measuredTxt}`, lean: (Math.sign(fusion.score) as -1 | 0 | 1) });
   for (const s of conf.signals) R.push({ key: s.key, label: s.label, value: s.detail, lean: s.vote });
@@ -552,6 +562,7 @@ MEASURED FACTS (real data, 23 pairs, out-of-sample) — weigh them above textboo
 CONFLUENCE LAYER (NEW, logic-based, not separately measured) — four independent reads that CONFIRM or WARN, they do not override the core: Bollinger stretch, RSI divergence, rejection wick, candle-exhaustion. When the confluence net agrees with the core, conviction is higher; when it conflicts, be cautious.
 FRAME SENSITIVITY: this is a ${tier === "micro" ? "MICRO (seconds)" : tier === "small" ? "SMALL (1-2 min)" : "NORMAL (>=3 min)"} frame. ${tier !== "normal" ? "Small/seconds frames are faster and noisier: the periods and thresholds were tightened for sensitivity; treat single-candle noise with care and lean on the confluence confirmation." : "Standard periods apply."}
 VOLATILITY: ${reg.flat ? "market is VERY FLAT right now — low-quality conditions, prefer caution." : "normal volatility."}
+FINAL BOT GATE: you are one voter, not the sole decider. The bot emits a direction only if all required indicator/strategy votes, adjacent-frame votes, and every configured AI provider agree; neutral, missing data, disagreement, or a flat regime means the final result is NEUTRAL. Your confidence number is not a measured win probability.
 Default to the core fusion direction when |score| >= 2 and the confluence does not strongly conflict; deviate only with a concrete reason visible in the candles.
 Reply with JSON only: {"direction":"HIGHER"|"LOWER","candles":1-7,"confidence":50-95,"reason":"one or two short sentences in Arabic"}`;
     const lastBars = bars.slice(-20).map(b => `${b.o.toFixed(dec)} ${b.h.toFixed(dec)} ${b.l.toFixed(dec)} ${b.c.toFixed(dec)}`).join("\n");
@@ -603,14 +614,14 @@ ${lastBars}`;
     // Gemini Flash on every frame: in production Gemini 2.5 Pro exceeded the 25 s budget (thinking +
     // retries -> "AI timeout") and exhausted the free-tier quota (429) within minutes.
     const gSlot: AIProvider = "gemini";
-    const geminiReady = hasNativeKey(gSlot);
+    const claudeReady = hasNativeKey("claude"), geminiReady = hasNativeKey(gSlot);
     [cv, gv] = await Promise.all([
-      ask("claude", "claude", hasNativeKey("claude") ? "Claude" : "Claude (نموذج بديل)"),
+      claudeReady ? ask("claude", "claude", "Claude") : Promise.resolve(null),
       geminiReady ? ask(gSlot, "gemini", gSlot === "gemini" ? "Gemini Flash" : "Gemini Pro") : Promise.resolve(null),
     ]);
     const word = (d: "HIGHER" | "LOWER") => (d === "HIGHER" ? "صاعد" : "هابط");
     const vReading = (key: string, label: string, v: Vote | null, missing: string): BotReading =>
-      v ? { key, label: v.label, value: `${word(v.dir)}${v.conf ? ` · ثقة ${v.conf}%` : ""}`, lean: v.dir === "HIGHER" ? 1 : -1 }
+      v ? { key, label: v.label, value: `${word(v.dir)}${v.conf ? ` · تقدير النموذج ${v.conf}% (غير معاير)` : ""}`, lean: v.dir === "HIGHER" ? 1 : -1 }
         : { key, label, value: missing, lean: 0 };
     R.push(vReading("m_claude", "Claude", cv, aiErr.claude ?? "لم يرد"));
     R.push(vReading("m_gemini", "Gemini", gv, geminiReady ? (aiErr.gemini ?? "لم يرد") : "غير مفعّل — أضف GEMINI_API_KEY في Railway"));
@@ -621,18 +632,22 @@ ${lastBars}`;
     R.push({ key: "m_agree", label: "رأي الذكاء الاصطناعي", value: agreeTxt, lean: 0 });
   }
 
-  // ===== Unanimous consensus (owner's rule — NO weights) + multi-timeframe agreement =====
-  // EVERY directional voter must point the SAME way with ZERO opposition — the 4 core engines + the 4
-  // strategies + EMA + higher trend + the S/R levels + any AI that answered — AND the lower + higher
-  // adjacent frames must agree too; otherwise محايد. (The owner chose to include EMA/trend/levels, so a
-  // signal is now rare and very high-conviction: the fade core AND the trend side must point the same way.)
-  const stratVotes = [...fusion.votes.map(v => v.vote), ...conf.signals.map(s => s.vote)];
-  const BASE_VOTER_KEYS = ["trend", "ema", "level", "atLevel"];                     // EMA + trend + S/R levels
+  // ===== Strict unanimous decision: neutral/missing votes do not count as agreement =====
+  // Directional voters: four core engines, four confluence strategies, EMA, HTF trend,
+  // nearby S/R, current-frame move, MACD momentum, RSI, and every configured AI provider.
+  // Stochastic remains informational because it has no measured edge. Flat regime is a veto.
+  const stratVotes = [...fusion.votes.filter(v => v.key !== "f_stoch").map(v => v.vote), ...conf.signals.map(s => s.vote)];
+  const BASE_VOTER_KEYS = ["trend", "ema", "level", "atLevel", "move", "momentum", "rsi"];
   const baseVotes = R.filter(r => BASE_VOTER_KEYS.includes(r.key)).map(r => r.lean);
+  const claudeReady = hasNativeKey("claude"), geminiReady = hasNativeKey("gemini");
+  const aiComplete = (claudeReady || geminiReady) && (!claudeReady || !!cv) && (!geminiReady || !!gv);
   const aiVotes = [cv, gv].filter((v): v is Vote => !!v).map(v => (v.dir === "HIGHER" ? 1 : -1));
+  const durationVotes = [...(claudeReady ? [cv?.candles] : []), ...(geminiReady ? [gv?.candles] : [])];
+  const durationComplete = durationBy !== "ai" || (aiComplete && durationVotes.length > 0 && durationVotes.every(v => v !== undefined && v === durationVotes[0]));
+  if (durationBy === "ai" && durationComplete) candles = durationVotes[0] ?? 1;
   const voters = [...stratVotes, ...baseVotes, ...aiVotes];
   const pos = voters.filter(v => v > 0).length, neg = voters.filter(v => v < 0).length;
-  const frameDir: -1 | 0 | 1 = pos > 0 && neg === 0 ? 1 : neg > 0 && pos === 0 ? -1 : 0;
+  const frameDir: -1 | 0 | 1 = unanimous(voters);
   const ladder = Object.keys(BOT_FRAMES);
   const li = ladder.indexOf(frame);
   const lowerF = li > 0 ? ladder[li - 1] : null, higherF = li >= 0 && li < ladder.length - 1 ? ladder[li + 1] : null;
@@ -640,29 +655,29 @@ ${lastBars}`;
     if (!nf) return null;
     try {
       const nb = await frameBars(pair, nf as BotFrame);
-      if (nb.length < 60) return null;                                 // no data yet -> does not block
+      if (nb.length < 60) return null;
       const nsec = BOT_FRAMES[nf];
-      const vs = [...fusionEngines(nb, nsec).votes.map(v => v.vote), ...confluenceEngines(nb, nsec).signals.map(s => s.vote)];
-      const p = vs.filter(v => v > 0).length, n = vs.filter(v => v < 0).length;
-      return p > 0 && n === 0 ? 1 : n > 0 && p === 0 ? -1 : 0;
+      const vs = [...fusionEngines(nb, nsec).votes.filter(v => v.key !== "f_stoch").map(v => v.vote), ...confluenceEngines(nb, nsec).signals.map(s => s.vote)];
+      return unanimous(vs);
     } catch { return null; }
   };
   const [lowerDir, higherDir] = await Promise.all([neighborDir(lowerF), neighborDir(higherF)]);
-  const lowerOK = lowerF === null || lowerDir === null || lowerDir === frameDir;    // missing/no-data does not block
-  const higherOK = higherF === null || higherDir === null || higherDir === frameDir;
-  const neutral = frameDir === 0 || !lowerOK || !higherOK;
+  const lowerOK = lowerF === null || (lowerDir !== null && lowerDir !== 0 && lowerDir === frameDir);
+  const higherOK = higherF === null || (higherDir !== null && higherDir !== 0 && higherDir === frameDir);
+  const neutral = frameDir === 0 || !aiComplete || !durationComplete || reg.flat || !lowerOK || !higherOK;
   const signalDir: "HIGHER" | "LOWER" | "NEUTRAL" = neutral ? "NEUTRAL" : frameDir > 0 ? "HIGHER" : "LOWER";
   direction = frameDir > 0 ? "HIGHER" : frameDir < 0 ? "LOWER" : (pos >= neg ? "HIGHER" : "LOWER");
-  const agreeCount = Math.max(pos, neg);
-  const agreeing = frameDir > 0 ? pos : frameDir < 0 ? neg : Math.max(pos, neg);   // votes with the signal
-  const opposing = frameDir > 0 ? neg : frameDir < 0 ? pos : Math.min(pos, neg);   // votes against (0 when unanimous)
-  confidence = neutral ? 50 : Math.min(92, 55 + agreeCount * 3);
+  const agreeCount = frameDir === 0 ? Math.max(pos, neg) : voters.length;
+  const agreeing = frameDir > 0 ? pos : frameDir < 0 ? neg : Math.max(pos, neg);
+  const opposing = frameDir > 0 ? neg : frameDir < 0 ? pos : Math.min(pos, neg);
+  // This is a rule-satisfaction display, not a calibrated probability of winning.
+  confidence = neutral ? 50 : Math.min(92, 55 + agreeCount * 2);
   const dirWord = (d: -1 | 0 | 1 | null) => (d === 1 ? "صاعد" : d === -1 ? "هابط" : d === null ? "—" : "محايد");
   const arLabel = (f: string | null) => (f ? (FRAME_LABEL_AR[f] ?? f) : "لا يوجد");
   R.push({ key: "consensus", label: "إجماع المؤشرات", value: neutral ? `لا إجماع — ${pos} شراء / ${neg} بيع` : `إجماع تام: ${agreeCount} متفق · 0 معارض`, lean: neutral ? 0 : frameDir });
   R.push({ key: "mtf", label: "توافق الفريمات", value: `${arLabel(lowerF)}: ${dirWord(lowerDir)} · ${arLabel(frame)}: ${dirWord(frameDir)} · ${arLabel(higherF)}: ${dirWord(higherDir)}`, lean: neutral ? 0 : frameDir });
   reason = neutral
-    ? `محايد — لم تتفق كل المؤشرات والاستراتيجيات${!lowerOK || !higherOK ? " أو اختلفت الفريمات المجاورة" : ""} (${pos} شراء / ${neg} بيع).`
+    ? `محايد — يوجد صوت محايد/متعارض أو بيانات ناقصة أو سوق مسطح${!aiComplete ? " أو رد AI مطلوب مفقود" : ""}${!durationComplete ? " أو لم يتفق AI على مدة صالحة" : ""}${!lowerOK || !higherOK ? " أو فريم مجاور غير متفق/غير متاح" : ""} (${pos} شراء / ${neg} بيع).`
     : `✅ إجماع تام: ${agreeCount} مؤشراً/استراتيجية بلا معارض، والفريمان المجاوران (${arLabel(lowerF)}، ${arLabel(higherF)}) ${signalDir === "HIGHER" ? "صاعدان" : "هابطان"}.`;
 
   // entry = the live tick NOW (after the analysis), expiry = entry + N candles of the frame
@@ -740,12 +755,12 @@ export async function scanOpportunities(frame: BotFrame, market: MarketFilter = 
       const dir = f.score > 0 ? 1 : f.score < 0 ? -1 : 0;
       const cAgree = dir === 0 ? 0 : Math.sign(cf.net) === dir ? Math.min(Math.abs(cf.net), 2) : 0;
       // "all-agree" idea: unanimous strategy consensus (4 core + 4 confluence, zero opposition) — same as the manual tab's core.
-      const allv = [...f.votes.map(v => v.vote), ...cf.signals.map(s => s.vote)];
-      const vp = allv.filter(v => v > 0).length, vn = allv.filter(v => v < 0).length;
-      const consensus: "HIGHER" | "LOWER" | null = vp > 0 && vn === 0 ? "HIGHER" : vn > 0 && vp === 0 ? "LOWER" : null;
+      const allv = [...f.votes.filter(v => v.key !== "f_stoch").map(v => v.vote), ...cf.signals.map(s => s.vote)];
+      const exactConsensus = !reg.flat ? unanimous(allv) : 0;
+      const consensus: "HIGHER" | "LOWER" | null = exactConsensus === 1 ? "HIGHER" : exactConsensus === -1 ? "LOWER" : null;
       const conviction = Math.abs(f.score) + cAgree * 0.5 + (consensus ? 1.5 : 0) - (reg.flat ? 0.5 : 0);   // full consensus ranks first
       return {
-        pair, label: BOT_PAIRS[pair], score: f.score, direction: f.score > 0 ? "HIGHER" : f.score < 0 ? "LOWER" : null,
+        pair, label: BOT_PAIRS[pair], score: f.score, direction: consensus,
         votes: f.votes.filter(v => v.key !== "f_stoch").map(v => ({ key: v.key, vote: v.vote, detail: v.detail })),
         confVotes: cf.signals.map(s => ({ key: s.key, vote: s.vote, detail: s.detail })), conf: cf.net, conviction, flat: reg.flat, consensus,
         price: live?.price ?? bars[bars.length - 1].c, decimals: decimalsOf(pair), barTime: bars[bars.length - 1].t,
@@ -754,7 +769,8 @@ export async function scanOpportunities(frame: BotFrame, market: MarketFilter = 
   }));
   const out: ScanResult = {
     frame, at: now, strongMin: 2, errors, fxClosed, warmingUp: warming, market,
-    rows: rows.filter((r): r is ScanRow => !!r).sort((a, b) => b.conviction - a.conviction || Math.abs(b.score) - Math.abs(a.score) || a.pair.localeCompare(b.pair)),
+    // "Opportunities" means the exact 8/8 directional voters agree and the market is not flat.
+    rows: rows.filter((r): r is ScanRow => !!r && r.consensus !== null).sort((a, b) => b.conviction - a.conviction || Math.abs(b.score) - Math.abs(a.score) || a.pair.localeCompare(b.pair)),
   };
   scanCache.set(cacheKey, out);
   return out;
@@ -774,7 +790,7 @@ export async function signalLog(userId: number, scope: "today" | "all"): Promise
 }
 
 // ── SUPER SIGNALS ─────────────────────────────────────────────────────────────
-// A pair qualifies when >= 5 of the 9 frames vote the same way (sign of the measured fusion score)
+// A pair qualifies when >= 5 of the fixed 8 SUPER frames vote the same way (sign of the measured fusion score)
 // AND at least one of those agreeing frames has >= 3 of the 4 fusion engines agreeing (|score| >= 3).
 // Entry frame = the SHORTEST strong frame; expiry = 1 candle of it; entry = live tick at detection.
 // Every super signal is journaled under a system owner (userId 0) and settled on the real tick, so
@@ -819,7 +835,7 @@ const superState = { lastRun: 0, running: false, viewersAt: 0, scannedPairs: 0, 
 async function superScanPair(pair: string): Promise<SuperSignal | null> {
   const votes: { frame: string; score: number; sec: number }[] = [];
   const barsByFrame = new Map<string, Bar[]>();
-  for (const frame of Object.keys(BOT_FRAMES) as BotFrame[]) {
+  for (const frame of SUPER_FRAMES) {
     try {
       const bars = await frameBars(pair, frame);
       if (bars.length < 60) continue;
@@ -827,6 +843,7 @@ async function superScanPair(pair: string): Promise<SuperSignal | null> {
       votes.push({ frame, score: fusionEngines(bars, BOT_FRAMES[frame]).score, sec: BOT_FRAMES[frame] });
     } catch { /* frame unavailable now */ }
   }
+  if (votes.length !== SUPER_FRAMES.length) return null; // the denominator is exactly 8; missing frames cannot be silently dropped
   const up = votes.filter(v => v.score > 0), down = votes.filter(v => v.score < 0);
   const side = up.length >= SUPER_MIN_FRAMES ? up : down.length >= SUPER_MIN_FRAMES ? down : null;
   if (!side) return null;
@@ -839,11 +856,11 @@ async function superScanPair(pair: string): Promise<SuperSignal | null> {
   const ef = strong[0];
   const entryAt = Date.now(), durationSec = ef.sec;
   const strongest = Math.max(...side.map(v => Math.abs(v.score)));
-  // confluence confirmation on the entry frame — now a GATE: the 4 strategies must not CONTRADICT the
-  // fused direction (the "all-agree" idea applied to SUPER). If they oppose, skip this pair entirely.
+  // Confluence confirmation on the entry frame: require 3 of its 4 strategies to vote in the same direction.
   const efBars = barsByFrame.get(ef.frame) ?? [];
   const cf = efBars.length ? confluenceEngines(efBars, ef.sec) : { signals: [], net: 0 };
-  if (cf.net !== 0 && (cf.net > 0) !== (direction === "HIGHER")) return null;         // strategies disagree -> no SUPER
+  const confAgree = cf.signals.filter(s => s.vote !== 0 && (s.vote > 0) === (direction === "HIGHER")).length;
+  if (volRegime(efBars).flat || confAgree < 3) return null; // at least 3 of the 4 confirm; flat market blocks
   const confHits = cf.signals.filter(s => s.vote !== 0 && (s.vote > 0) === (direction === "HIGHER")).map(s => s.label);
   const confluence = confHits.join("، ");
   const R: BotReading[] = [
@@ -860,7 +877,7 @@ async function superScanPair(pair: string): Promise<SuperSignal | null> {
   const id = await insertTrade(SUPER_OWNER, base);
   const sig: SuperSignal = {
     tradeId: id, pair, label: symbol, direction, frames: votes.map(v => ({ frame: v.frame, score: v.score })),
-    agree: side.length, total: votes.length, entryFrame: ef.frame, strongest, entry: tick.price, at: entryAt,
+    agree: side.length, total: SUPER_FRAMES.length, entryFrame: ef.frame, strongest, entry: tick.price, at: entryAt,
     expiryAt: entryAt + durationSec * 1000, decimals: decimalsOf(pair), confNet: cf.net, confluence,
   };
   if (superSink) { try { superSink({ signal: sig, text: superTelegramText(sig) }); } catch (e: any) { console.warn("[SUPER] telegram push:", e?.message); } }
@@ -904,5 +921,5 @@ export async function superSignals(market: MarketFilter = "all"): Promise<{ sign
   const now = Date.now();
   const inMarket = (p: string) => (market === "otc" ? isOtc(p) : market === "live" ? !isOtc(p) : true);
   const signals = superRecent.filter(s => inMarket(s.pair)).slice(0, 25).map(s => ({ ...s, expired: now >= s.expiryAt }));
-  return { signals, telegram: !!superSink, state: { ...superState }, market, rule: `${SUPER_MIN_FRAMES}+ فريمات متفقة + ${SUPER_MIN_FUSION}/4 اندماج أساسي${superSink ? " → تلغرام" : ""}` };
+  return { signals, telegram: !!superSink, state: { ...superState }, market, rule: `${SUPER_MIN_FRAMES}/8 فريمات متفقة + ${SUPER_MIN_FUSION}/4 اندماج أساسي + 3/4 استراتيجيات تأكيد${superSink ? " → تلغرام" : ""}` };
 }

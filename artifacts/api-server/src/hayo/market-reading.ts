@@ -51,6 +51,12 @@ export const EVIDENCE_NOTE =
 /** Ladder of three timeframes for a base timeframe (seconds). */
 export function readingLadder(baseSec: number): Array<{ sec: number; name: string }> {
   const L: Record<number, Array<[number, string]>> = {
+    // Seconds charts need a seconds-scale ladder. Falling back to 1h here left the
+    // S/R module with almost no aggregated bars and silently produced no levels.
+    5: [[5, "5s"], [15, "15s"], [30, "30s"]],
+    10: [[10, "10s"], [30, "30s"], [60, "1m"]],
+    15: [[15, "15s"], [60, "1m"], [180, "3m"]],
+    30: [[30, "30s"], [120, "2m"], [300, "5m"]],
     60: [[60, "1m"], [300, "5m"], [900, "15m"]],
     300: [[300, "5m"], [900, "15m"], [3600, "1h"]],
     900: [[900, "15m"], [3600, "1h"], [14400, "4h"]],
