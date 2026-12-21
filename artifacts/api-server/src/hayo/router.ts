@@ -3473,9 +3473,10 @@ const root = document.getElementById('root');`;
         pair: z.string().min(3).max(24),                       // OTC pairs grow at runtime; analyzeSignal validates
         frame: z.enum(Object.keys(BOT_FRAMES) as [string, ...string[]]),
         durationBy: z.enum(["frame", "ai"]).default("frame"),
+        useAI: z.boolean().default(true),
       }))
       .mutation(async ({ ctx, input }) => {
-        try { return await analyzeSignal(ctx.user.id, input.pair, input.frame as BotFrame, input.durationBy); }
+        try { return await analyzeSignal(ctx.user.id, input.pair, input.frame as BotFrame, input.durationBy, input.useAI); }
         catch (e: any) { console.warn(`[SignalBot] analyze refused ${input.pair} ${input.frame}: ${String(e?.message ?? e).slice(0, 160)}`); throw new TRPCError({ code: "BAD_REQUEST", message: e?.message || "تعذّر التحليل" }); }
       }),
     signalBotTrade: tradingProcedure

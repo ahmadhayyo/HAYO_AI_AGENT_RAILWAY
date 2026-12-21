@@ -19,6 +19,7 @@
  * Unofficial and reverse-engineered: Quotex can change it or restrict the account. Read-only: no orders.
  */
 import WebSocket from "ws";
+import {validBar,rollup} from "./signal-engine";
 import { ingestTick, recentTicks } from "./live-feed";
 import { createHmac, timingSafeEqual } from "crypto";
 
@@ -55,18 +56,16 @@ for (const p of [...MAJOR_OTC, ...EXOTIC_OTC]) registerOtcAsset(`${p}_otc`);
 // Per-asset state from Quotex: open flag (instruments list field 14) + last tick time.
 const otcOpenFlag = new Map<string, boolean>();          // asset(lower) -> open per Quotex
 const otcLastTick = new Map<string, number>();           // asset(lower) -> ms
-let otcFlagsAt = 0;                                      // when Quotex last sent its instruments list
-const OTC_TICK_FRESH_MS = 20_000, OTC_FLAGS_FRESH_MS = 5 * 60_000;
-/** Tradable = Quotex's own open flag (fresh list) says open; without a fresh list, it must be ticking.
- *  A pair Quotex lists as open is NOT called "closed" just because its ticks paused for a moment. */
-export function otcAssetOpen(pair: string): boolean {
-  const p = OTC_PAIRS[pair]; if (!p) return false;
-  const a = p.asset.toLowerCase();
-  const flag = otcOpenFlag.get(a);
-  if (flag === false) return false;
-  if (flag === true && Date.now() - otcFlagsAt < OTC_FLAGS_FRESH_MS) return true;
-  return Date.now() - (otcLastTick.get(a) ?? 0) < OTC_TICK_FRESH_MS;
+const flagAt=new Map<string,number>();
+export function otcHealth(pair:string) {
+  const a=OTC_PAIRS[pair]?.asset.toLowerCase();
+  if (!a || otcOpenFlag.get(a)===false) return "closed";
+  if (otcOpenFlag.get(a)!==true || Date.now()-(flagAt.get(a)??0)>150000) return "unknown";
+  const t=otcLastTick.get(a);
+  if(!t)return "warming";
+  return Date.now()-t<=5000?"ready":"stale";
 }
+export function otcAssetOpen(pair:string){return otcHealth(pair)==="ready"}
 
 // -- On-demand data ("want") -------------------------------------------------
 // Quotex streams ticks only for followed assets and history only when asked. When the bot needs a pair
@@ -79,16 +78,20 @@ export function otcWant(pair: string, periods: number[] = []): void {
   const p = OTC_PAIRS[pair]; if (!p) return;
   wantAsset.set(p.asset, Date.now() + WANT_TTL_MS);
   for (const per of periods) {
-    const k = `${p.asset}|${per}`, st = candleStore.get(`${p.asset.toLowerCase()}|${per}`);
-    const fresh = !!st?.length && st[st.length - 1].t >= Math.floor(Date.now() / 1000) - per * 3 - 60;
-    if (!fresh && Date.now() - (wantHist.get(k) ?? 0) > 20_000) wantHist.set(k, 0);
+    const k = `${p.asset}|${per}`;
+    // The caller has already checked the extended series. Recent but gappy data also needs repair.
+    if (Date.now() - (wantHist.get(k) ?? 0) > 20_000) wantHist.set(k, 0);
   }
 }
 function takeWants(): { want: string[]; hist: [string, number][] } {
   const now = Date.now(), want: string[] = [], hist: [string, number][] = [];
   for (const [a, until] of wantAsset) { if (until > now) want.push(a); else wantAsset.delete(a); }
-  for (const [k, at] of wantHist) if (at === 0) { const [a, per] = k.split("|"); hist.push([a, Number(per)]); wantHist.set(k, now); }
-  return { want: want.slice(0, 30), hist: hist.slice(0, 40) };
+  for (const [k, at] of wantHist) if (at === 0) {
+    if (hist.length >= 8) break;
+    const [a, per] = k.split("|");
+    hist.push([a, Number(per)]); wantHist.set(k, now);
+  }
+  return { want, hist };
 }
 /** Wait (bounded) until the pair has a fresh tick and, if asked, enough candles at a period. */
 export async function otcEnsure(pair: string, periodSec = 0, minBars = 0, timeoutMs = 7_000): Promise<void> {
@@ -98,8 +101,8 @@ export async function otcEnsure(pair: string, periodSec = 0, minBars = 0, timeou
   const ok = () => Date.now() - (otcLastTick.get(a) ?? 0) < 5_000 && (!periodSec || bridgeCandles(pair, periodSec, minBars).length >= minBars);
   while (!ok() && Date.now() < end) await new Promise(r => setTimeout(r, 400));
 }
-export function otcPairsState(): { id: string; label: string; open: boolean; exotic: boolean; flag: boolean | null }[] {
-  return Object.entries(OTC_PAIRS).map(([id, v]) => ({ id, label: v.symbol, open: otcAssetOpen(id), exotic: v.exotic, flag: otcOpenFlag.get(v.asset.toLowerCase()) ?? null }));
+export function otcPairsState(): { id: string; label: string; open: boolean; exotic: boolean; flag: boolean | null; health:string }[] {
+  return Object.entries(OTC_PAIRS).map(([id, v]) => ({ id, label: v.symbol, open: otcAssetOpen(id), health:otcHealth(id), exotic: v.exotic, flag: otcOpenFlag.get(v.asset.toLowerCase()) ?? null }));
 }
 
 export interface QBar { t: number; o: number; h: number; l: number; c: number }
@@ -174,30 +177,36 @@ export function bridgeIngest(body: any): { ticks: number; candles: number; instr
     if (body.hb.diag && typeof body.hb.diag === "object") bridge.diag = body.hb.diag;
     if (!wasLive && bridgeLive()) { bridge.since = now; console.log("[Quotex] browser bridge live (heartbeat, Quotex socket open)"); }
   }
-  if (Array.isArray(body?.instruments) && body.instruments.length) otcFlagsAt = now;
+
   for (const row of Array.isArray(body?.instruments) ? body.instruments.slice(0, 600) : []) {
     const asset = String(row?.[0] ?? "");
     const pair = registerOtcAsset(asset, typeof row?.[2] === "string" ? row[2].slice(0, 40) : undefined);
-    if (pair) { otcOpenFlag.set(asset.toLowerCase(), !!row[1]); ins++; }
+    if (pair && [false,true,0,1].includes(row[1])) { otcOpenFlag.set(asset.toLowerCase(), !!row[1]); flagAt.set(asset.toLowerCase(),now); ins++; }
   }
   for (const row of Array.isArray(body?.ticks) ? body.ticks.slice(0, 5000) : []) {
     const asset = String(row?.[0] ?? "");
     const pair = PAIR_OF_ASSET[asset.toLowerCase()] ?? registerOtcAsset(asset);
     const ts = Number(row?.[1]), px = Number(row?.[2]);
     if (!pair || !(px > 0) || !isFinite(ts)) continue;
-    const at = Math.min(ts > 1e12 ? ts : Math.round(ts * 1000), now);
+    const stamp=ts>1e12?ts:Math.round(ts*1000);
+    if(!Number.isFinite(px)||stamp>now+2000||stamp<(otcLastTick.get(asset.toLowerCase())??0))continue;
+    const at=Math.min(stamp,now);
     if (now - at > 120_000) continue;                                   // ignore stale replays
     ingestTick(OTC_PAIRS[pair].symbol, px, at, "quotex-bridge");
-    otcLastTick.set(OTC_PAIRS[pair].asset.toLowerCase(), now);
+    otcLastTick.set(OTC_PAIRS[pair].asset.toLowerCase(), at);
     minute.assets.add(pair);
     n++;
   }
   const cd = body?.candles;
-  if (cd && cd.asset && Array.isArray(cd.data) && Number(cd.period) > 0) {
+  if (cd && PAIR_OF_ASSET[String(cd.asset).toLowerCase()] && Array.isArray(cd.data) && [5,10,15,30,60,300,900,3600].includes(Number(cd.period))) {
     const rows: QBar[] = [];
     for (const x of cd.data.slice(-2000)) if (Array.isArray(x) && x.length >= 5) rows.push({ t: Number(x[0]), o: +x[1], c: +x[2], h: +x[3], l: +x[4] });
     rows.sort((a, b) => a.t - b.t);
-    if (rows.length) {
+    while(rows.length && rows[rows.length-1].t+Number(cd.period)>now/1000)rows.pop();
+    const key=String(cd.asset).toLowerCase()+"|"+Number(cd.period);
+    const existing=candleStore.get(key)??[];
+    if (rows.length && rows.every((b,i)=>validBar(b)&&b.t%Number(cd.period)===0&&b.t<=now/1000&&(i===0||b.t>rows[i-1].t))
+        && (!existing.length||existing[existing.length-1].t<=rows[rows.length-1].t)) {
       candleStore.set(`${String(cd.asset).toLowerCase()}|${Number(cd.period)}`, rows); c = rows.length; bridge.candles++;
       minute.candles[String(cd.period)] = (minute.candles[String(cd.period)] ?? 0) + 1;
     }
@@ -214,7 +223,7 @@ function bridgeCandles(pair: string, periodSec: number, count: number): QBar[] {
   const p = OTC_PAIRS[pair];
   let stored = candleStore.get(`${p.asset.toLowerCase()}|${periodSec}`) ?? [];
   // seconds frame Quotex did not deliver at its own period -> build it from 5 s history
-  if (!stored.length && periodSec < 60 && periodSec % 5 === 0) stored = aggregateBars(candleStore.get(`${p.asset.toLowerCase()}|5`) ?? [], periodSec);
+  if (!stored.length && periodSec < 60 && periodSec % 5 === 0) stored = rollup(candleStore.get(`${p.asset.toLowerCase()}|5`) ?? [],5,periodSec,Date.now()/1000);
   const cur = Math.floor(Date.now() / 1000 / periodSec) * periodSec;
   const lastT = stored.length ? stored[stored.length - 1].t : 0;
   const ext: QBar[] = [];
@@ -227,17 +236,7 @@ function bridgeCandles(pair: string, periodSec: number, count: number): QBar[] {
   }
   return [...stored.filter(b => b.t < cur), ...ext].slice(-count);
 }
-function aggregateBars(src: QBar[], periodSec: number): QBar[] {
-  const out: QBar[] = [];
-  for (const b of src) {
-    const k = Math.floor(b.t / periodSec) * periodSec, o = out[out.length - 1];
-    if (o && o.t === k) { o.h = Math.max(o.h, b.h); o.l = Math.min(o.l, b.l); o.c = b.c; }
-    else out.push({ t: k, o: b.o, h: b.h, l: b.l, c: b.c });
-  }
-  return out;
-}
 const host = () => (process.env.QUOTEX_HOST || "quotex.com").trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
-
 function send(msg: string): void { if (ws && ws.readyState === WebSocket.OPEN) ws.send(msg); }
 
 /** Parse one inbound frame (text or binary). Exported for tests. */
@@ -264,6 +263,9 @@ export function handleQuotexFrame(raw: any, isBinary = false): void {
   const ev = pendingEvent; pendingEvent = "";
   // ticks may also arrive wrapped in a text event: ["quotes/stream", [[asset, ts, price, dir], ...]]
   if (Array.isArray(data) && typeof data[0] === "string" && Array.isArray(data[1]) && Array.isArray(data[1][0])) data = data[1];
+  if(Array.isArray(data)&&Array.isArray(data[0])&&data[0].length>14){
+    bridgeIngest({instruments:data.map(r=>[r[1],r[14],r[2]])});return;
+  }
   // ticks: [[asset, ts, price, direction], ...]
   if (Array.isArray(data) && Array.isArray(data[0]) && typeof data[0][0] === "string") {
     for (const row of data) {
@@ -272,7 +274,7 @@ export function handleQuotexFrame(raw: any, isBinary = false): void {
       if (!pair || !(px > 0) || !isFinite(ts)) continue;
       const at = ts > 1e12 ? ts : Math.round(ts * 1000);
       ingestTick(OTC_PAIRS[pair].symbol, px, Math.min(at, Date.now()), "quotex-otc");
-      otcLastTick.set(OTC_PAIRS[pair].asset.toLowerCase(), Date.now());
+      otcLastTick.set(OTC_PAIRS[pair].asset.toLowerCase(), Math.min(at,Date.now()));
       state.lastTick = Date.now(); state.ticks++;
     }
     return;
@@ -311,6 +313,7 @@ function startPing(ms: number): void {
 }
 
 function subscribeAll(): void {
+  send('42["instruments/get"]');
   for (const p of Object.values(OTC_PAIRS)) send(`42["instruments/update",${JSON.stringify({ asset: p.asset, period: 60 })}]`);
 }
 
@@ -318,18 +321,18 @@ function subscribeAll(): void {
 export async function quotexCandles(pair: string, periodSec: number, count: number, timeoutMs = 8_000): Promise<QBar[]> {
   const p = OTC_PAIRS[pair];
   if (!p) return [];
-  if (state.status !== "authorized") {
+  if (bridgeLive() || state.status !== "authorized") {
     if (!bridgeLive()) return [];
     const need = Math.min(count, 60);
     let r = bridgeCandles(pair, periodSec, count);
-    if (r.length < need) { await otcEnsure(pair, periodSec, need, Math.min(timeoutMs, 6_000)); r = bridgeCandles(pair, periodSec, count); }
+    if (r.length < need && timeoutMs>0) { await otcEnsure(pair, periodSec, need, Math.min(timeoutMs, 6_000)); r = bridgeCandles(pair, periodSec, count); }
     return r;
   }
   const index = ++reqIndex;
   const now = Math.floor(Date.now() / 1000);
   const wkey = `${p.asset.toLowerCase()}|${index}`;           // replies are matched lower-cased
   const rows = await new Promise<QBar[]>((resolve) => {
-    const t = setTimeout(() => { waiters.delete(wkey); resolve([]); }, timeoutMs);
+    const t = setTimeout(() => { waiters.delete(wkey); resolve([]); }, timeoutMs||4000);
     waiters.set(wkey, (r) => { clearTimeout(t); resolve(r); });
     send(`42["history/load",${JSON.stringify({ asset: p.asset, index, time: now, offset: periodSec * count, period: periodSec })}]`);
   });
@@ -356,7 +359,8 @@ async function run(): Promise<void> {
       sock.on("open", () => {
         send(`42["authorization",${JSON.stringify({ session: ssid, isDemo: process.env.QUOTEX_DEMO === "0" ? 0 : 1, tournamentId: 0 })}]`);
         if (beatTimer) clearInterval(beatTimer);
-        beatTimer = setInterval(() => send('42["tick"]'), 5_000);
+        let beats=0;
+        beatTimer = setInterval(() => {send('42["tick"]');if(++beats%12===0)send('42["instruments/get"]')}, 5_000);
       });
       sock.on("message", (d: any, isBinary: any) => handleQuotexFrame(d, !!isBinary));
       sock.on("unexpected-response", (_req: any, res: any) => { setStatus("error", `HTTP ${res.statusCode} on websocket upgrade (Cloudflare/region? try QUOTEX_HOST or QUOTEX_COOKIES)`); });

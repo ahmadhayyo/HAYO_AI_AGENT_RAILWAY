@@ -28,7 +28,7 @@ import { computeMarketReading, readingText, intervalSeconds, type MarketReading 
 import { runClaudeEdge, edgeReport, refreshEdge, edgeRun, edgeCell, edgeLine, edgeAllows, edgeGateMode, setEdgeGateMode, EDGE_TFS } from "../hayo/claude-edge";
 import { runMomentumLab, momentumReport, momentumSignal, MOMENTUM_ASSETS } from "../hayo/momentum-lab";
 import { enqueueEaSignal, enqueueEaMark, getEaSettings, updateEaSettings, regenerateEaToken, setEaNotifier, TP_R } from "../hayo/ea-bridge";
-import { setSuperSink } from "../hayo/signal-bot";
+import { setSuperSink, setTelegramMarket } from "../hayo/signal-bot";
 import { loadBotSetting, saveBotSetting } from "../hayo/db";
 import { metaFeatures, metaConfidence, META_MIN_CONF, META_ENABLED } from "../hayo/meta-model";
 import { freshExtremeNoLine, trendMisaligned, type TrendGateMode } from "../hayo/extreme-filter";
@@ -3281,7 +3281,16 @@ export function startTelegramBot(webhookUrl?: string, tokenOverride?: string, bo
   if (botRole === "trading") setEaNotifier(text => { sendHtmlSafe(bot, ownerChatId, text).catch(() => {}); });
   if (botRole === "trading") setDerivNotifier(text => { sendHtmlSafe(bot, ownerChatId, text).catch(() => {}); });
   // SUPER SIGNALS → Telegram: push each new super signal from the mobile bot to the owner chat.
-  if (botRole === "trading") setSuperSink(({ text }) => { sendHtmlSafe(bot, ownerChatId, text).catch(() => {}); });
+  if (botRole === "trading") {
+    setSuperSink(({ text }) => sendHtmlSafe(bot,ownerChatId,text));
+    bot.onText(/^\/super_market\s+(all|live|otc)\s*$/,async(msg,match)=>{
+      if(!isOwner(msg.chat.id)||!match)return;
+      try {
+        await setTelegramMarket(match[1] as "all"|"live"|"otc");
+        await sendHtmlSafe(bot,ownerChatId,"سوق تنبيهات SUPER · "+match[1]);
+      } catch {console.warn("[SUPER] market update or acknowledgement failed")}
+    });
+  }
 
   // /deriv [token | stake N | real on|off] — Deriv auto-execution of binary signals
   bot.onText(/^\/deriv\b(.*)$/, async (msg, match) => {

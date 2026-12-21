@@ -79,13 +79,14 @@ const state = { oanda: "off" as string, deriv: "off" as string, binance: "off" a
 function onTick(symbol: string, bid: number, ask: number, at: number, source: string): void {
   if (!(bid > 0) || !(ask > 0) || !isFinite(at)) return;
   const prev = ticks.get(symbol);
+  if (prev && at < prev.at) return;
   // A lower-priority source never overrides a higher one that is still live.
   if (prev && prev.source !== source && (PRIORITY[prev.source] ?? 0) > (PRIORITY[source] ?? 0) && Date.now() - prev.at < FRESH_MS) return;
   if (!prev || at - prev.at > 30_000) coveredSince.set(symbol, at);   // first tick or a gap
   ticks.set(symbol, { price: bid, bid, ask, at, source });
   // Rolling tick history (seconds-candles + exact binary settlement). Gaps reset it.
   let hist = tickHist.get(symbol);
-  if (!hist || (hist.length && at - hist[hist.length - 1].at > 30_000)) { hist = []; tickHist.set(symbol, hist); }
+  if (!hist || (prev && prev.source!==source) || (hist.length && at - hist[hist.length - 1].at > 30_000)) { hist = []; tickHist.set(symbol, hist); }
   if (!hist.length || at >= hist[hist.length - 1].at) hist.push({ at, bid });
   const cut = at - TICK_HISTORY_MS;
   if (hist.length > 64 && hist[0].at < cut) { let k = 0; while (k < hist.length && hist[k].at < cut) k++; hist.splice(0, k); }

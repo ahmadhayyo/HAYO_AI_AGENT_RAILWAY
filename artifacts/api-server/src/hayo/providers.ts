@@ -196,7 +196,7 @@ const geminiLabel = (i: number) => geminiKeyEntries()[i]?.name ?? `GEMINI key #$
 const geminiKeyProblem = (status: number, text: string) =>
   status === 401 || status === 403 || status === 429 || (status === 400 && /API[_ ]KEY|api key/i.test(text));
 
-async function geminiFetch(model: string, body: string, timeoutMs: number): Promise<Response> {
+async function geminiFetch(model: string, body: string, timeoutMs: number, signal?:AbortSignal): Promise<Response> {
   const keys = geminiKeys();
   if (!keys.length) throw new Error("Gemini: no API key configured");
   const now = Date.now();
@@ -207,7 +207,7 @@ async function geminiFetch(model: string, body: string, timeoutMs: number): Prom
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": key },
       body,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ?? AbortSignal.timeout(timeoutMs),
     });
     const text = await res.text();
     const copy = new Response(text, { status: res.status, headers: { "Content-Type": "application/json" } });
@@ -290,7 +290,8 @@ export function getAvailableProviders(): ProviderConfig[] {
 export async function callProvider(
   provider: AIProvider,
   systemPrompt: string,
-  userMessage: string
+  userMessage: string,
+  options?: {nativeOnly?:boolean;signal?:AbortSignal}
 ): Promise<{ content: string; provider: AIProvider; duration: number }> {
   const startTime = Date.now();
 
@@ -303,6 +304,7 @@ export async function callProvider(
   // Determine the actual provider to use.
   let actualProvider: AIProvider = provider;
   if (!isNativeAvailable(provider)) {
+    if(options?.nativeOnly) throw Error("Provider unavailable");
     // No native key for this slot → serve it via OpenRouter (free model), keeping the label.
     if (orKey()) {
       try {
@@ -326,7 +328,7 @@ export async function callProvider(
           max_tokens: 8192,
           system: systemPrompt,
           messages: [{ role: "user", content: userMessage }],
-        });
+        },options?.signal ? {signal:options.signal,maxRetries:0}:undefined);
         content = result.content[0].type === "text" ? result.content[0].text : "";
         break;
       }
@@ -363,23 +365,23 @@ export async function callProvider(
         let usedModel = "";
         let lastStatus = 0, lastMsg = "";
         for (const model of modelsToTry) {
-          for (let retry = 0; retry < 2; retry++) {
+          for (let retry = 0; retry < (options?.nativeOnly?1:2); retry++) {
             try {
-              const res = await geminiFetch(model, geminiBody, 60000);
+              const res = await geminiFetch(model, geminiBody, 60000,options?.signal);
               geminiData = await res.json() as any;
               lastStatus = res.status; lastMsg = String(geminiData?.error?.message ?? "");
               if (res.status === 503 || res.status === 429) {
-                if (retry === 0) { await new Promise(r => setTimeout(r, 4000)); continue; }
+                if (!options?.nativeOnly && retry === 0) { await new Promise(r => setTimeout(r, 4000)); continue; }
                 break;
               }
               if (!res.ok || geminiData.error) {
-                if (retry === 0) { await new Promise(r => setTimeout(r, 2000)); continue; }
+                if (!options?.nativeOnly && retry === 0) { await new Promise(r => setTimeout(r, 2000)); continue; }
                 break;
               }
               geminiOk = true;
               usedModel = model;
               break;
-            } catch { if (retry === 0) { await new Promise(r => setTimeout(r, 2000)); continue; } break; }
+            } catch { if (!options?.nativeOnly && retry === 0) { await new Promise(r => setTimeout(r, 2000)); continue; } break; }
           }
           if (geminiOk) break;
         }
@@ -429,6 +431,7 @@ export async function callProvider(
       duration: Date.now() - startTime,
     };
   } catch (error: any) {
+    if(options?.nativeOnly)throw error;
     // Native call failed (e.g. out of credit / rate-limited) → OpenRouter free fallback for this slot.
     if (orKey()) {
       try {

@@ -7,7 +7,7 @@
  * Written with String.raw so a regex/escape in the page code is emitted exactly as typed
  * (v1.1 shipped a literal newline inside a regex and never ran).
  *
- * Robustness (v1.3):
+ * Robustness (v1.4):
  *  - sends never give up: bounded outbox, retry with backoff; a failed CORS read falls back to a
  *    no-cors send (data still delivered). The pop-up relay is used ONLY on desktop and ONLY after a
  *    real CSP block of our origin — never on a phone (pop-ups are blocked there).
@@ -18,32 +18,34 @@
  *  - on-demand: the server's reply lists assets/periods the bot needs now; the page follows them and
  *    loads that history at once.
  */
-export const BRIDGE_VERSION = "1.3";
+export const BRIDGE_VERSION = "1.4";
 
 export function bridgeScript(origin: string, token: string, assets: string[]): string {
   return String.raw`(()=>{const O=${JSON.stringify(origin)},T=${JSON.stringify(token)},A=${JSON.stringify(assets)},V=${JSON.stringify(BRIDGE_VERSION)},U=O+"/api/otc/ingest/"+T,R=O+"/api/otc/relay/"+T;
 if(window.__hayoOtc){console.log("HAYO OTC bridge already running");return}window.__hayoOtc=V;
 const S=new Set(A),P=[5,10,15,30,60,300,900,3600],mobile=/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
 const D={v:V,opens:0,closes:0,codes:{},rejects:0,sendFail:0,ev:{}};
+let nextHistory=Date.now()*100;
 let ws=null,authed=false,lastMsg=0,lastPing=0,pingMs=24e3,backoff=1e3,retryT=0,hp={},hk=0,q=[],lastFlush=0,hiddenAt=0;
 let out=[],sending=false,backS=1e3,csp=false,pop=null,popAt=0;
 document.addEventListener("securitypolicyviolation",e=>{if(String(e.blockedURI||"").indexOf(O)===0)csp=true});
 const relay=s=>{if(mobile)return false;if(!pop||pop.closed){pop=window.open(R,"hayo_otc_relay","width=360,height=200");popAt=Date.now();if(!pop)return false}
 const f=()=>{try{pop.postMessage(JSON.parse(s),O)}catch(_){}};Date.now()-popAt<2500?setTimeout(f,2500):f();return true};
-const reply=j=>{if(!j)return;(j.want||[]).forEach(a=>{S.add(a);follow(a)});(j.hist||[]).forEach(x=>histP(x[0],x[1],0))};
-const done=j=>{out.shift();sending=false;backS=1e3;reply(j);pump()};
+const recentFollow=new Map();
+const reply=j=>{if(!j||!authed)return;(j.want||[]).forEach(a=>{if(!S.has(a)||Date.now()-(recentFollow.get(a)||0)<15000)return;recentFollow.set(a,Date.now());follow(a)});(j.hist||[]).forEach((x,i)=>{if(S.has(x[0])&&P.includes(x[1]))histP(x[0],x[1],i*150)})};
+const done=(j,s)=>{if(out[0]===s)out.shift();sending=false;backS=1e3;reply(j);pump()};
 const pump=()=>{if(sending||!out.length)return;const s=out[0];sending=true;
 if(csp&&relay(s)){out.shift();sending=false;return pump()}
 const retry=()=>{D.sendFail++;sending=false;setTimeout(pump,backS);backS=Math.min(backS*2,15e3)};
-fetch(U,{method:"POST",headers:{"Content-Type":"text/plain"},body:s,credentials:"omit",keepalive:s.length<6e4})
-.then(r=>{if(r.ok)return r.json().catch(()=>null).then(done);if(r.status===403){out=[];sending=false;console.warn("HAYO: bridge token rejected, reinstall the script from the bot");return}retry()},
+fetch(U,{method:"POST",headers:{"Content-Type":"text/plain"},body:s,credentials:"omit",signal:AbortSignal.timeout(8000),keepalive:s.length<6e4})
+.then(r=>{if(r.ok)return r.json().catch(()=>null).then(j=>done(j,s));if(r.status===403){out=[];sending=false;console.warn("HAYO: bridge token rejected, reinstall the script from the bot");return}retry()},
 /* network/CORS failure only: send blind (opaque), the data still arrives */
-()=>fetch(U,{method:"POST",mode:"no-cors",headers:{"Content-Type":"text/plain"},body:s,credentials:"omit"}).then(()=>done(null),retry))};
+()=>fetch(U,{method:"POST",mode:"no-cors",signal:AbortSignal.timeout(8000),headers:{"Content-Type":"text/plain"},body:s,credentials:"omit"}).then(()=>done(null,s),retry))};
 const post=b=>{out.push(JSON.stringify(b));if(out.length>40)out.splice(0,out.length-40);pump()};
 const flush=()=>{if(q.length){post({ticks:q});q=[]}lastFlush=Date.now()};
 const send=m=>{if(ws&&ws.readyState===1){ws.send(m);return true}return false};
 const follow=a=>{send('42["instruments/update",'+JSON.stringify({asset:a,period:60})+"]");send('42["depth/follow",'+JSON.stringify(a)+"]")};
-const histP=(a,p,delay)=>{const i=Date.now()*100+(hk++%100);hp[i]=p;setTimeout(()=>send('42["history/load",'+JSON.stringify({asset:a,index:i,time:Math.floor(Date.now()/1e3),offset:p*300,period:p})+"]"),delay)};
+const histP=(a,p,delay)=>{const i=++nextHistory;hp[i]=p;setTimeout(()=>send('42["history/load",'+JSON.stringify({asset:a,index:i,time:Math.floor(Date.now()/1e3),offset:p*300,period:p})+"]"),delay)};
 const hist=()=>{let k=0;S.forEach(a=>P.forEach(p=>histP(a,p,(k++)*150)))};
 const sched=()=>{clearTimeout(retryT);retryT=setTimeout(go,backoff);backoff=Math.min(backoff*2,15e3)};
 function go(){clearTimeout(retryT);retryT=0;if(ws&&ws.readyState<2)return;
@@ -62,7 +64,7 @@ const i=s.search(/[\[{]/);if(i<0)return;let d;try{d=JSON.parse(s.slice(i))}catch
 if(Array.isArray(d)&&typeof d[0]=="string"&&Array.isArray(d[1])&&Array.isArray(d[1][0]))d=d[1];
 if(Array.isArray(d)&&Array.isArray(d[0])&&typeof d[0][0]=="string"){for(const r of d)q.push([r[0],r[1],r[2]]);if(Date.now()-lastFlush>800)flush();return}
 if(Array.isArray(d)&&Array.isArray(d[0])&&typeof d[0][1]=="string"&&d[0].length>14){const L=d.filter(r=>Array.isArray(r)&&/_otc$/i.test(r[1]||""));
-post({instruments:L.map(r=>[r[1],!!r[14],String(r[2]||"").replace(/\s+/g," ")])});let k=0;for(const r of L)if(r[14]&&!S.has(r[1])){S.add(r[1]);follow(r[1]);P.forEach(p=>histP(r[1],p,(k++)*150))}return}
+post({instruments:L.map(r=>[r[1],r[14]===true||r[14]===1||r[14]==="1",String(r[2]||"").replace(/\s+/g," ")])});let k=0;for(const r of L)if(r[14]&&A.includes(r[1])&&!S.has(r[1])){S.add(r[1]);follow(r[1]);P.forEach(p=>histP(r[1],p,(k++)*150))}return}
 const o=Array.isArray(d)&&typeof d[0]=="string"?d[1]:Array.isArray(d)&&d.length===1?d[0]:d;
 if(o&&o.asset&&(o.data||o.candles)){const per=o.period||hp[o.index]||60;delete hp[o.index];post({candles:{asset:o.asset,period:per,data:o.data||o.candles}})}}}
 const wake=()=>{if(document.visibilityState==="hidden"){hiddenAt=Date.now();return}
